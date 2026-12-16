@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"ellie/internal/chat"
 	"ellie/internal/protocol"
@@ -17,9 +18,11 @@ import (
 // fakeGateways is one gateway below, "work", whose tasks the test moves by
 // hand.
 type fakeGateways struct {
-	mu    sync.Mutex
-	tasks map[string]task.Task
-	down  bool // Task fails as if work could not be reached
+	mu       sync.Mutex
+	tasks    map[string]task.Task
+	down     bool     // Task fails as if work could not be reached
+	messages []string // follow-ups sent, as "ID: text"
+	clock    int      // seconds of work's clock, advanced by every change
 }
 
 func (f *fakeGateways) Below(context.Context) []Remote {
@@ -32,9 +35,31 @@ func (f *fakeGateways) StartTask(_ context.Context, path, title, _, agentName st
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	t := task.Task{ID: "tsk_remote", Title: title, Agent: agentName, State: task.Queued}
+	t := task.Task{ID: "tsk_remote", Title: title, Agent: agentName, State: task.Queued, UpdatedAt: f.tick()}
 	f.tasks[t.ID] = t
 	return t, nil
+}
+
+func (f *fakeGateways) MessageTask(_ context.Context, _, id, text string) (task.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.tasks[id]
+	if !ok {
+		return task.Task{}, protocol.Errorf(protocol.CodeNotFound, "no task %s", id)
+	}
+	if !task.CanMove(t.State, task.Queued) {
+		return task.Task{}, protocol.Errorf(protocol.CodeConflict, "task %s is %s", id, t.State)
+	}
+	f.messages = append(f.messages, id+": "+text)
+	t.State, t.UpdatedAt = task.Queued, f.tick()
+	f.tasks[id] = t
+	return t, nil
+}
+
+// tick advances work's clock; call it with f.mu held.
+func (f *fakeGateways) tick() time.Time {
+	f.clock++
+	return time.Unix(int64(f.clock), 0).UTC()
 }
 
 func (f *fakeGateways) Task(_ context.Context, _, id string) (task.Task, error) {
@@ -55,7 +80,7 @@ func (f *fakeGateways) set(id string, state task.State, report string) task.Task
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	t := f.tasks[id]
-	t.State, t.Report = state, report
+	t.State, t.Report, t.UpdatedAt = state, report, f.tick()
 	f.tasks[id] = t
 	return t
 }

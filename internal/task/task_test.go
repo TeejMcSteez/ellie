@@ -79,7 +79,15 @@ func TestCanMove(t *testing.T) {
 		{NeedsInput, Working, true},
 		{NeedsInput, Failed, true},
 		{NeedsInput, Done, false},
+		{Working, Blocked, true},
+		{Blocked, Queued, true},
+		{Blocked, Canceled, true},
+		{Blocked, Working, false},
+		{Done, Queued, true},
+		{Failed, Queued, true},
 		{Done, Working, false},
+		{Done, Canceled, false},
+		{Canceled, Queued, false},
 		{Canceled, Working, false},
 	}
 	for _, tt := range tests {

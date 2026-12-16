@@ -15,19 +15,20 @@ import (
 // The methods every gateway serves. Their params and results are the types
 // below; a method that takes or returns nothing uses Empty.
 const (
-	MethodInfo       = "gateway.info"
-	MethodChatSend   = "chat.send"
-	MethodChatList   = "chat.list"
-	MethodThreadGet  = "thread.get"
-	MethodTaskList   = "task.list"
-	MethodTaskGet    = "task.get"
-	MethodTaskCreate = "task.create"
-	MethodTaskCancel = "task.cancel"
-	MethodRunPending = "run.pending"
-	MethodRunApprove = "run.approve"
-	MethodRunDeny    = "run.deny"
-	MethodMemoryGet  = "memory.get"
-	MethodMemorySet  = "memory.set"
+	MethodInfo        = "gateway.info"
+	MethodChatSend    = "chat.send"
+	MethodChatList    = "chat.list"
+	MethodThreadGet   = "thread.get"
+	MethodTaskList    = "task.list"
+	MethodTaskGet     = "task.get"
+	MethodTaskCreate  = "task.create"
+	MethodTaskCancel  = "task.cancel"
+	MethodTaskMessage = "task.message"
+	MethodRunPending  = "run.pending"
+	MethodRunApprove  = "run.approve"
+	MethodRunDeny     = "run.deny"
+	MethodMemoryGet   = "memory.get"
+	MethodMemorySet   = "memory.set"
 
 	MethodRoutineList   = "routine.list"
 	MethodRoutineCreate = "routine.create"
@@ -92,6 +93,13 @@ type TaskCreateParams struct {
 	Agent string `json:"agent"`
 }
 
+// TaskMessageParams is a follow-up from the person to a task that has
+// stopped.
+type TaskMessageParams struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
 // RunPendingResult lists the tool calls waiting for approval.
 type RunPendingResult struct {
 	Approvals []run.Approval `json:"approvals"`
@@ -109,19 +117,20 @@ type MemoryParams struct {
 
 func (g *Gateway) methodTable() map[string]Handler {
 	return map[string]Handler{
-		MethodInfo:       handle(g.info),
-		MethodChatSend:   handle(g.chatSend),
-		MethodChatList:   handle(g.chatList),
-		MethodThreadGet:  handle(g.threadGet),
-		MethodTaskList:   handle(g.taskList),
-		MethodTaskGet:    handle(g.taskGet),
-		MethodTaskCreate: handle(g.taskCreate),
-		MethodTaskCancel: handle(g.taskCancel),
-		MethodRunPending: handle(g.runPending),
-		MethodRunApprove: handle(g.decide(true)),
-		MethodRunDeny:    handle(g.decide(false)),
-		MethodMemoryGet:  handle(g.memoryGet),
-		MethodMemorySet:  handle(g.memorySet),
+		MethodInfo:        handle(g.info),
+		MethodChatSend:    handle(g.chatSend),
+		MethodChatList:    handle(g.chatList),
+		MethodThreadGet:   handle(g.threadGet),
+		MethodTaskList:    handle(g.taskList),
+		MethodTaskGet:     handle(g.taskGet),
+		MethodTaskCreate:  handle(g.taskCreate),
+		MethodTaskCancel:  handle(g.taskCancel),
+		MethodTaskMessage: handle(g.taskMessage),
+		MethodRunPending:  handle(g.runPending),
+		MethodRunApprove:  handle(g.decide(true)),
+		MethodRunDeny:     handle(g.decide(false)),
+		MethodMemoryGet:   handle(g.memoryGet),
+		MethodMemorySet:   handle(g.memorySet),
 
 		MethodRoutineList:   handle(g.routineList),
 		MethodRoutineCreate: handle(g.routineCreate),
@@ -174,6 +183,10 @@ func (g *Gateway) taskCreate(ctx context.Context, p TaskCreateParams) (task.Task
 
 func (g *Gateway) taskCancel(ctx context.Context, p IDParams) (task.Task, error) {
 	return g.deps.Dispatch.CancelTask(ctx, p.ID)
+}
+
+func (g *Gateway) taskMessage(ctx context.Context, p TaskMessageParams) (task.Task, error) {
+	return g.deps.Dispatch.MessageTask(ctx, "", p.ID, p.Text, chat.AuthorUser)
 }
 
 func (g *Gateway) runPending(context.Context, Empty) (RunPendingResult, error) {

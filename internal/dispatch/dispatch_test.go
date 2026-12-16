@@ -58,7 +58,7 @@ func setup(t *testing.T, coordinator, worker []fake.Turn, extra ...tool.Tool) *e
 		coordinator: fake.New(coordinator...),
 		worker:      fake.New(worker...),
 	}
-	workerTools := []string{"update_task"}
+	workerTools := []string{"update_task", "wait_for_reply"}
 	for _, tl := range extra {
 		workerTools = append(workerTools, tl.Spec().Name)
 	}
@@ -66,7 +66,7 @@ func setup(t *testing.T, coordinator, worker []fake.Turn, extra ...tool.Tool) *e
 		Coordinator: "coordinator",
 		Agents: map[string]Agent{
 			"coordinator": {Spec: agent.Spec{SystemPrompt: "You coordinate."}, Runner: agent.Loop{Provider: e.coordinator},
-				Tools: []string{"start_task", "memory_write"}},
+				Tools: []string{"start_task", "message_task", "memory_write"}},
 			"worker": {Spec: agent.Spec{SystemPrompt: "You do tasks."}, Runner: agent.Loop{Provider: e.worker},
 				Tools: workerTools},
 		},
@@ -372,6 +372,9 @@ func TestNewChecksConfig(t *testing.T) {
 		{"worker with start_task", Config{Coordinator: "c", Agents: map[string]Agent{
 			"c": {Runner: loop}, "w": {Runner: loop, Tools: []string{"start_task"}}}}},
 		{"coordinator with update_task", Config{Coordinator: "c", Agents: map[string]Agent{"c": {Runner: loop, Tools: []string{"update_task"}}}}},
+		{"coordinator with wait_for_reply", Config{Coordinator: "c", Agents: map[string]Agent{"c": {Runner: loop, Tools: []string{"wait_for_reply"}}}}},
+		{"worker with message_task", Config{Coordinator: "c", Agents: map[string]Agent{
+			"c": {Runner: loop}, "w": {Runner: loop, Tools: []string{"message_task"}}}}},
 		{"unknown tool", Config{Coordinator: "c", Agents: map[string]Agent{"c": {Runner: loop, Tools: []string{"teleport"}}}}},
 		{"extra tool named like a built-in", Config{Coordinator: "c", Agents: map[string]Agent{"c": {Runner: loop}}, Tools: []tool.Tool{extra}}},
 	}

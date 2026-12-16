@@ -1,7 +1,8 @@
 // Package dispatch decides which agent answers what. A message in the main
 // conversation starts a run of the coordinator. A new task starts a run of
-// its worker. A finished task is reported in the main conversation, which
-// starts the coordinator again so it can tell you.
+// its worker, and so does a follow-up to a task that has stopped. A task
+// that finishes or asks a question is reported in the main conversation,
+// which starts the coordinator again so it can tell you.
 //
 // dispatch is the one place that joins chat, task and run, and it builds
 // each run's input: history, notes and tools. It holds no state that
@@ -101,13 +102,15 @@ type Dispatcher struct {
 	gateways    Gateways         // nil until Reach; then only read
 	routines    builtin.Routines // nil until ManageRoutines; then only read
 
-	mu   sync.Mutex
-	seen string // ID of the newest main-conversation message a coordinator run has read
+	mu    sync.Mutex
+	seen  string            // ID of the newest main-conversation message a coordinator run has read
+	asked map[string]string // by task ID, the question of a run that called wait_for_reply
 }
 
 // New checks the configuration and returns a Dispatcher. Every agent's tools
-// must exist for its role: start_task is for the coordinator, update_task
-// for workers, and memory_write and the extra tools for both.
+// must exist for its role: start_task and message_task are for the
+// coordinator, update_task and wait_for_reply for workers, and the others
+// for both.
 func New(cfg Config, deps Deps) (*Dispatcher, error) {
 	d := &Dispatcher{
 		coordinator: cfg.Coordinator,
@@ -117,6 +120,7 @@ func New(cfg Config, deps Deps) (*Dispatcher, error) {
 		catchUp:     cfg.CatchUp,
 		log:         cfg.Log,
 		deps:        deps,
+		asked:       make(map[string]string),
 	}
 	if d.history <= 0 {
 		d.history = DefaultHistory
@@ -143,8 +147,8 @@ func New(cfg Config, deps Deps) (*Dispatcher, error) {
 	sort.Strings(d.workers)
 	for _, t := range cfg.Tools {
 		switch t.Spec().Name {
-		case builtin.NameStartTask, builtin.NameUpdateTask, builtin.NameMemoryWrite,
-			builtin.NameListRoutines, builtin.NameSaveRoutine, builtin.NameDeleteRoutine:
+		case builtin.NameStartTask, builtin.NameMessageTask, builtin.NameUpdateTask, builtin.NameWaitForReply,
+			builtin.NameMemoryWrite, builtin.NameListRoutines, builtin.NameSaveRoutine, builtin.NameDeleteRoutine:
 			return nil, fmt.Errorf("dispatch: tool %s has the name of a built-in tool", t.Spec().Name)
 		}
 	}
@@ -204,9 +208,10 @@ func (d *Dispatcher) StartTask(ctx context.Context, title, brief, agentName stri
 	return t, d.submit(d.workerJob(t))
 }
 
-// CancelTask stops a task that has not finished, and its run. If the task
-// moves on while being canceled, such as when its run starts at that moment,
-// the cancel is tried again, since every unfinished state can be canceled.
+// CancelTask stops a task that is queued, running or waiting for a reply,
+// and its run. If the task moves on while being canceled, such as when its
+// run starts at that moment, the cancel is tried again while its new state
+// can still be canceled.
 func (d *Dispatcher) CancelTask(ctx context.Context, id string) (task.Task, error) {
 	const attempts = 5
 	for i := 1; ; i++ {
@@ -218,11 +223,60 @@ func (d *Dispatcher) CancelTask(ctx context.Context, id string) (task.Task, erro
 		if protocol.CodeOf(err) != protocol.CodeConflict || i == attempts {
 			return task.Task{}, err
 		}
-		if current, getErr := d.deps.Tasks.Get(ctx, id); getErr != nil || current.State.Final() {
+		if current, getErr := d.deps.Tasks.Get(ctx, id); getErr != nil || !task.CanMove(current.State, task.Canceled) {
 			return task.Task{}, err
 		}
 	}
 }
+
+// MessageTask sends a follow-up to a task that has stopped: one that is
+// done, failed or waiting for a reply. The task is queued again, the text
+// is added to its thread and to the end of its agent's history, and its
+// agent runs on from there. from is the person or, for the coordinator's
+// message_task, AuthorAgent; the thread shows which.
+//
+// gateway is "" for a task on this gateway, or the path of a gateway below
+// for a task started there from here; then the task returned is that
+// gateway's, and this gateway follows it again until it reports.
+func (d *Dispatcher) MessageTask(ctx context.Context, gateway, id, text string, from chat.Author) (task.Task, error) {
+	if strings.TrimSpace(text) == "" {
+		return task.Task{}, protocol.Errorf(protocol.CodeBadRequest, "a follow-up needs text")
+	}
+	if gateway != "" {
+		return d.messageRemote(ctx, gateway, id, text)
+	}
+	t, err := d.deps.Tasks.Get(ctx, id)
+	if err != nil {
+		return task.Task{}, err
+	}
+	if !task.CanMove(t.State, task.Queued) {
+		return task.Task{}, protocol.Errorf(protocol.CodeConflict,
+			"task %s is %s; only a task that is done, failed or waiting for a reply takes a follow-up", id, t.State)
+	}
+	if _, ok := d.agents[t.Agent]; !ok || t.Agent == d.coordinator {
+		return task.Task{}, protocol.Errorf(protocol.CodeConflict, "no agent named %q runs tasks any more", t.Agent)
+	}
+	// Moving first means that of two follow-ups at once only one is taken;
+	// the run cannot start before submit, so the history is in place by then.
+	if t, err = d.deps.Tasks.Transition(ctx, id, task.Queued); err != nil {
+		return task.Task{}, err
+	}
+	turn, post := text, text
+	if from == chat.AuthorUser {
+		turn = personPrefix + text
+	} else {
+		from, post = chat.AuthorSystem, "From the coordinator: "+text
+	}
+	if err := d.appendTranscript(ctx, id, []provider.Message{provider.TextMessage(provider.RoleUser, turn)}); err != nil {
+		return task.Task{}, errors.Join(err, d.fail(ctx, t, "Ellie could not save the follow-up."))
+	}
+	d.post(ctx, t.ThreadID, from, post)
+	return t, d.submit(d.workerJob(t))
+}
+
+// personPrefix marks a follow-up from the person in a worker's history,
+// where the brief and the coordinator's follow-ups have no mark.
+const personPrefix = "(From the person) "
 
 // Recover deals with the tasks a previous process left behind: those that
 // were running have lost their run and fail, and those still queued are
@@ -394,7 +448,9 @@ func (d *Dispatcher) workerJob(t task.Task) run.Job {
 
 // taskHistory returns the task's transcript as a model's history. A task
 // that has not run yet starts from its brief, which is saved as the first
-// entry of its transcript.
+// entry of its transcript. Neighbouring messages of one role are joined: a
+// follow-up to a run that stopped after tool results would otherwise make
+// two user turns in a row.
 func (d *Dispatcher) taskHistory(ctx context.Context, t task.Task) ([]provider.Message, error) {
 	entries, err := d.deps.Tasks.Transcript(ctx, t.ID)
 	if err != nil {
@@ -404,11 +460,17 @@ func (d *Dispatcher) taskHistory(ctx context.Context, t task.Task) ([]provider.M
 		brief := []provider.Message{provider.TextMessage(provider.RoleUser, t.Brief)}
 		return brief, d.appendTranscript(ctx, t.ID, brief)
 	}
-	history := make([]provider.Message, len(entries))
+	var history []provider.Message
 	for i, e := range entries {
-		if err := json.Unmarshal(e, &history[i]); err != nil {
+		var m provider.Message
+		if err := json.Unmarshal(e, &m); err != nil {
 			return nil, fmt.Errorf("dispatch: transcript of task %s, entry %d: %w", t.ID, i+1, err)
 		}
+		if n := len(history); n > 0 && history[n-1].Role == m.Role {
+			history[n-1].Parts = append(history[n-1].Parts, m.Parts...)
+			continue
+		}
+		history = append(history, m)
 	}
 	return history, nil
 }
@@ -425,8 +487,14 @@ func (d *Dispatcher) appendTranscript(ctx context.Context, taskID string, msgs [
 	return d.deps.Tasks.AppendTranscript(ctx, taskID, entries)
 }
 
-// finishTask records what a worker's run returned and reports the task.
+// finishTask records what a worker's run returned and reports the task. A
+// run that asked a question with wait_for_reply and ended well leaves the
+// task blocked, with the question as its report.
 func (d *Dispatcher) finishTask(ctx context.Context, t task.Task, res agent.Result, runErr error) {
+	d.mu.Lock()
+	question := d.asked[t.ID]
+	delete(d.asked, t.ID)
+	d.mu.Unlock()
 	if len(res.Messages) > 0 {
 		if err := d.appendTranscript(ctx, t.ID, res.Messages); err != nil {
 			d.log.Error("save transcript", "task_id", t.ID, "error", err)
@@ -442,9 +510,13 @@ func (d *Dispatcher) finishTask(ctx context.Context, t task.Task, res agent.Resu
 	case report == "":
 		err = d.fail(ctx, t, "The agent stopped without writing an answer.")
 	default:
-		var done task.Task
-		if done, err = d.deps.Tasks.Finish(ctx, t.ID, task.Done, report); err == nil {
-			d.report(ctx, done)
+		to := task.Done
+		if question != "" {
+			to, report = task.Blocked, question
+		}
+		var stopped task.Task
+		if stopped, err = d.deps.Tasks.Finish(ctx, t.ID, to, report); err == nil {
+			d.report(ctx, stopped)
 		}
 	}
 	// A conflict means the task was canceled or already finished, so there
@@ -464,22 +536,29 @@ func (d *Dispatcher) fail(ctx context.Context, t task.Task, report string) error
 	return nil
 }
 
-// report posts a finished task's report in its thread and a note in the
-// main conversation, and starts the coordinator so it can pass it on.
+// report posts the report of a task that stopped in its thread and a note
+// in the main conversation, and starts the coordinator so it can pass it on.
 func (d *Dispatcher) report(ctx context.Context, t task.Task) {
-	author, outcome := chat.AuthorAgent, "is done"
-	if t.State != task.Done {
-		author, outcome = chat.AuthorSystem, string(t.State)
+	author := chat.AuthorAgent
+	if t.State == task.Failed || t.State == task.Canceled {
+		author = chat.AuthorSystem
 	}
 	d.post(ctx, t.ThreadID, author, t.Report)
-	d.announce(ctx, t.Title, t.ID, outcome, t.Report)
+	d.announce(ctx, t.Title, t.ID, t.State, t.Report)
 }
 
-// announce posts a note in the main conversation that a task finished, and
-// starts the coordinator so it can pass the report on. which names the task,
-// such as its ID.
-func (d *Dispatcher) announce(ctx context.Context, title, which, outcome, report string) {
-	d.post(ctx, "", chat.AuthorSystem, fmt.Sprintf("Task %q (%s) %s. Its report:\n\n%s", title, which, outcome, report))
+// announce posts a note in the main conversation that a task stopped in
+// state, and starts the coordinator so it can pass the report on. which
+// names the task, such as its ID.
+func (d *Dispatcher) announce(ctx context.Context, title, which string, state task.State, report string) {
+	outcome, label := string(state), "Its report"
+	switch state {
+	case task.Done:
+		outcome = "is done"
+	case task.Blocked:
+		outcome, label = "is waiting for a reply", "Its question"
+	}
+	d.post(ctx, "", chat.AuthorSystem, fmt.Sprintf("Task %q (%s) %s. %s:\n\n%s", title, which, outcome, label, report))
 	if err := d.submit(d.coordinatorJob()); err != nil {
 		d.log.Warn("start the coordinator on a task report", "task", which, "error", err)
 	}
@@ -528,9 +607,9 @@ func (d *Dispatcher) tools(ctx context.Context, a Agent, taskID string) ([]tool.
 		if slices.Contains(a.Tools, builtin.NameStartTask) {
 			agents = append(slices.Clone(d.workers), d.remoteAgents(ctx)...)
 		}
-		all = append(all, builtin.StartTask(taskTools{d}, agents))
+		all = append(all, builtin.StartTask(taskTools{d}, agents), builtin.MessageTask(taskTools{d}))
 	} else {
-		all = append(all, builtin.UpdateTask(taskTools{d}, taskID))
+		all = append(all, builtin.UpdateTask(taskTools{d}, taskID), builtin.WaitForReply(taskTools{d}, taskID))
 	}
 	reg, err := tool.NewRegistry(all...)
 	if err != nil {
@@ -548,6 +627,20 @@ func (tt taskTools) StartTask(ctx context.Context, title, brief, agentName strin
 		return fmt.Sprintf("%s on gateway %s", t.ID, agentName[:i]), nil
 	}
 	return t.ID, err
+}
+
+func (tt taskTools) MessageTask(ctx context.Context, gateway, taskID, text string) (string, error) {
+	if _, err := tt.d.MessageTask(ctx, gateway, taskID, text, chat.AuthorAgent); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Sent. Task %s runs again; its new report comes back to you.", taskID), nil
+}
+
+func (tt taskTools) Ask(_ context.Context, taskID, question string) error {
+	tt.d.mu.Lock()
+	defer tt.d.mu.Unlock()
+	tt.d.asked[taskID] = question
+	return nil
 }
 
 func (tt taskTools) SetSteps(ctx context.Context, taskID string, steps []builtin.Step) error {

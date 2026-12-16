@@ -82,6 +82,7 @@ const stateNames = {
   queued: "Queued",
   working: "Working",
   needs_input: "Needs you",
+  blocked: "Waiting for a reply",
   done: "Done",
   failed: "Failed",
   canceled: "Canceled",

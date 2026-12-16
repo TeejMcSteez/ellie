@@ -58,6 +58,7 @@ Each method is in the table in `internal/gateway/methods.go` with typed params a
 | `task.get` | `{id}` | `{task, transcript}` |
 | `task.create` | `{title, brief, agent}` | the task; an agent named `path/agent` starts it on that gateway below and returns that gateway's task |
 | `task.cancel` | `{id}` | the task |
+| `task.message` | `{id, text}` | the task, queued again; a follow-up to a task that is `blocked`, `done` or `failed`, which its worker reads as the next turn |
 | `run.pending` | none | `{approvals: [{callId, runId, session, tool, input}]}`, the tool calls waiting for a decision |
 | `run.approve`, `run.deny` | `{callId}` | `{}` |
 | `memory.get` | none | `{text}`, the gateway's notes |

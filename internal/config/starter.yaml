@@ -25,14 +25,14 @@ agents:
   coordinator:
     provider: local
     model: ${ELLIE_MODEL}
-    tools: [start_task, memory_write, list_routines, save_routine, delete_routine]
+    tools: [start_task, message_task, memory_write, list_routines, save_routine, delete_routine]
     # prompt: You are Ellie, a personal assistant.
     # max_turns: 25
     # max_tokens: 4096
   worker:
     provider: local
     model: ${ELLIE_MODEL}
-    tools: [update_task]
+    tools: [update_task, wait_for_reply]
     # max_turns: 25
     # max_tokens: 4096
 

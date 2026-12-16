@@ -1,6 +1,6 @@
 -- name: CreateDelegation :exec
-INSERT INTO delegations (id, path, task_id, title, agent, state, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+INSERT INTO delegations (id, path, task_id, title, agent, state, seen_at, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: Delegation :one
 SELECT * FROM delegations WHERE id = ?;
@@ -16,5 +16,5 @@ SELECT * FROM delegations WHERE state NOT IN (sqlc.slice(states)) ORDER BY creat
 
 -- SetDelegationState changes nothing unless the delegation is in state from.
 -- name: SetDelegationState :execrows
-UPDATE delegations SET state = sqlc.arg(to), updated_at = sqlc.arg(updated_at)
+UPDATE delegations SET state = sqlc.arg(to), seen_at = sqlc.arg(seen_at), updated_at = sqlc.arg(updated_at)
 WHERE id = sqlc.arg(id) AND state = sqlc.arg(from);

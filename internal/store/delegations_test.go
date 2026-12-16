@@ -32,14 +32,18 @@ func TestDelegations(t *testing.T) {
 	}
 
 	s.now = func() time.Time { return testTime.Add(time.Minute) }
-	moved, err := s.SetDelegationState(ctx, a.ID, "queued", "working")
-	if err != nil || moved.State != "working" {
+	if !a.Seen.IsZero() {
+		t.Errorf("Seen of a delegation created without one = %v, want zero", a.Seen)
+	}
+	seen := time.Date(2026, 12, 16, 9, 31, 0, 123456789, time.UTC)
+	moved, err := s.SetDelegationState(ctx, a.ID, "queued", "working", seen)
+	if err != nil || moved.State != "working" || !moved.Seen.Equal(seen.Truncate(time.Millisecond)) {
 		t.Fatalf("SetDelegationState = %+v, %v", moved, err)
 	}
-	if _, err := s.SetDelegationState(ctx, a.ID, "queued", "done"); !errors.Is(err, ErrConflict) {
+	if _, err := s.SetDelegationState(ctx, a.ID, "queued", "done", seen); !errors.Is(err, ErrConflict) {
 		t.Errorf("move from a state it left: err = %v, want ErrConflict", err)
 	}
-	if _, err := s.SetDelegationState(ctx, "dlg_missing", "queued", "done"); !errors.Is(err, ErrNotFound) {
+	if _, err := s.SetDelegationState(ctx, "dlg_missing", "queued", "done", seen); !errors.Is(err, ErrNotFound) {
 		t.Errorf("move a missing delegation: err = %v, want ErrNotFound", err)
 	}
 

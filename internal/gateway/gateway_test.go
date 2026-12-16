@@ -235,8 +235,8 @@ func TestSmallMethods(t *testing.T) {
 
 	var info InfoResult
 	call(t, g, MethodInfo, nil, &info)
-	if info.ID != "root" || len(info.Methods) != 19 || fmt.Sprint(info.Agents) != "[worker]" {
-		t.Errorf("gateway.info = %+v, want root, 19 methods and the worker", info)
+	if info.ID != "root" || len(info.Methods) != 20 || fmt.Sprint(info.Agents) != "[worker]" {
+		t.Errorf("gateway.info = %+v, want root, 20 methods and the worker", info)
 	}
 
 	call(t, g, MethodMemorySet, MemoryParams{Text: "Prefers aisle seats."}, nil)

@@ -20,6 +20,7 @@ type Delegation struct {
 	Title     string
 	Agent     string
 	State     string
+	Seen      time.Time // when the task last changed, by its gateway's clock; zero if not known
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
@@ -29,6 +30,7 @@ type Delegation struct {
 func (s *Store) CreateDelegation(ctx context.Context, d Delegation) (Delegation, error) {
 	now := s.stamp()
 	d.ID, d.CreatedAt, d.UpdatedAt = newID("dlg"), now, now
+	d.Seen = storedTime(d.Seen)
 	err := s.w.CreateDelegation(ctx, query.CreateDelegationParams{
 		ID:        d.ID,
 		Path:      d.Path,
@@ -36,6 +38,7 @@ func (s *Store) CreateDelegation(ctx context.Context, d Delegation) (Delegation,
 		Title:     d.Title,
 		Agent:     d.Agent,
 		State:     d.State,
+		SeenAt:    millisOrZero(d.Seen),
 		CreatedAt: millis(now),
 		UpdatedAt: millis(now),
 	})
@@ -72,13 +75,16 @@ func (s *Store) DelegationsNotIn(ctx context.Context, states ...string) ([]Deleg
 	return delegations(rows, err)
 }
 
-// SetDelegationState moves a delegation from one state to another and
-// returns it. It fails with ErrConflict if it is no longer in from, so that
-// two callers who saw the same change cannot both act on it.
-func (s *Store) SetDelegationState(ctx context.Context, id, from, to string) (Delegation, error) {
+// SetDelegationState moves a delegation from one state to another, records
+// when the task changed by its gateway's clock, and returns it. It fails
+// with ErrConflict if it is no longer in from, so that two callers who saw
+// the same change cannot both act on it.
+func (s *Store) SetDelegationState(ctx context.Context, id, from, to string, seen time.Time) (Delegation, error) {
 	var d Delegation
 	err := s.inTx(ctx, func(q *query.Queries) error {
-		n, err := q.SetDelegationState(ctx, query.SetDelegationStateParams{To: to, UpdatedAt: millis(s.stamp()), ID: id, From: from})
+		n, err := q.SetDelegationState(ctx, query.SetDelegationStateParams{
+			To: to, SeenAt: millisOrZero(seen), UpdatedAt: millis(s.stamp()), ID: id, From: from,
+		})
 		if err != nil {
 			return fmt.Errorf("store: update delegation %s: %w", id, err)
 		}
@@ -119,6 +125,7 @@ func delegation(row query.Delegation) Delegation {
 		Title:     row.Title,
 		Agent:     row.Agent,
 		State:     row.State,
+		Seen:      fromMillisOrZero(row.SeenAt),
 		CreatedAt: fromMillis(row.CreatedAt),
 		UpdatedAt: fromMillis(row.UpdatedAt),
 	}

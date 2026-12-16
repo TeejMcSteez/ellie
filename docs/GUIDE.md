@@ -21,8 +21,8 @@ agents:
   coordinator:
     provider: personal
     model: "${COORDINATOR_MODEL}"
-    tools: [start_task, memory_write, list_routines, save_routine, delete_routine]
-  worker: { provider: local, model: "${WORKER_MODEL}", tools: [update_task] }
+    tools: [start_task, message_task, memory_write, list_routines, save_routine, delete_routine]
+  worker: { provider: local, model: "${WORKER_MODEL}", tools: [update_task, wait_for_reply] }
 ```
 
 Provider kinds are `anthropic`, `openai` (any OpenAI-compatible server, with
@@ -40,6 +40,17 @@ A setup token works once, so if `ellie login` used it, paste the `token`
 from `~/.ellie/cli.json` into the browser instead, or restart with
 `ellie serve -setup` for a new one. The gateway listens on loopback only
 until you change `listen`.
+
+## Follow-ups
+
+A finished task can be picked up again. Open it and write in the box under
+its thread, such as "Only mornings, please"; the worker carries on from where
+it stopped, and its new report comes back to the main chat. The coordinator
+can do the same when you ask it for more from a task.
+
+A worker that needs an answer only you can give stops with a question. The
+task shows "Waiting for a reply", and the coordinator answers it if it can or
+asks you in the main chat. You can also answer on the task's page.
 
 ## Routines
 

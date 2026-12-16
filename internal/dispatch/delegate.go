@@ -25,6 +25,9 @@ type Gateways interface {
 	StartTask(ctx context.Context, path, title, brief, agent string) (task.Task, error)
 	// Task returns the task with the given ID on the gateway at path.
 	Task(ctx context.Context, path, id string) (task.Task, error)
+	// MessageTask sends a follow-up to the task with the given ID on the
+	// gateway at path.
+	MessageTask(ctx context.Context, path, id, text string) (task.Task, error)
 }
 
 // DefaultCatchUp is how often Watch asks gateways below about the tasks it
@@ -57,6 +60,23 @@ func (d *Dispatcher) delegate(ctx context.Context, path, title, brief, agentName
 	// The task may have moved on before it was recorded, and its events
 	// with it, so look once now.
 	d.check(ctx, path, t.ID)
+	return t, nil
+}
+
+// messageRemote sends a follow-up to a task started from here on the
+// gateway at path, and records its new state so that Watch follows it again.
+func (d *Dispatcher) messageRemote(ctx context.Context, path, id, text string) (task.Task, error) {
+	if d.gateways == nil {
+		return task.Task{}, protocol.Errorf(protocol.CodeBadRequest, "there are no gateways below this one")
+	}
+	if _, err := d.deps.Tasks.DelegationOf(ctx, path, id); err != nil {
+		return task.Task{}, err
+	}
+	t, err := d.gateways.MessageTask(ctx, path, id, text)
+	if err != nil {
+		return task.Task{}, err
+	}
+	d.track(ctx, path, t)
 	return t, nil
 }
 
@@ -142,7 +162,7 @@ func (d *Dispatcher) check(ctx context.Context, path, id string) {
 }
 
 // track records that a delegated task is in t.State, and reports it if
-// this is the change that finished it. A task you canceled is not reported,
+// this is the change that stopped it. A task you canceled is not reported,
 // as on this gateway.
 func (d *Dispatcher) track(ctx context.Context, path string, t task.Task) {
 	dl, moved, err := d.deps.Tasks.Track(ctx, path, t)
@@ -152,12 +172,8 @@ func (d *Dispatcher) track(ctx context.Context, path string, t task.Task) {
 		}
 		return
 	}
-	if !moved || !t.State.Final() || t.State == task.Canceled {
+	if !moved || !t.State.Stopped() || t.State == task.Canceled {
 		return
 	}
-	outcome := "is done"
-	if t.State != task.Done {
-		outcome = string(t.State)
-	}
-	d.announce(ctx, dl.Title, dl.TaskID+" on gateway "+dl.Gateway, outcome, t.Report)
+	d.announce(ctx, dl.Title, dl.TaskID+" on gateway "+dl.Gateway, t.State, t.Report)
 }

@@ -17,6 +17,7 @@ type Delegation struct {
 	State     string
 	CreatedAt int64
 	UpdatedAt int64
+	SeenAt    int64
 }
 
 type Memory struct {

@@ -1,11 +1,13 @@
 // One task: its brief, plan, report and thread, and what its agent did.
 
 import { useState } from "react";
-import { Conversation } from "./Chat.jsx";
+import { Composer, Conversation } from "./Chat.jsx";
 import { StateBadge } from "./TaskList.jsx";
 import { useConnection, useEvents, useLoad } from "./hooks.js";
 
-const finalStates = new Set(["done", "failed", "canceled"]);
+// The states a task can be canceled in, and those that take a follow-up.
+const cancelable = new Set(["queued", "working", "needs_input", "blocked"]);
+const followable = new Set(["blocked", "done", "failed"]);
 
 export function TaskView({ id }) {
   const conn = useConnection();
@@ -36,7 +38,7 @@ export function TaskView({ id }) {
       <header>
         <h1>{task.title}</h1>
         <StateBadge state={task.state} />
-        {!finalStates.has(task.state) && (
+        {cancelable.has(task.state) && (
           <button className="quiet" onClick={cancel}>Cancel task</button>
         )}
       </header>
@@ -53,7 +55,7 @@ export function TaskView({ id }) {
 
       {task.report && (
         <section className="report">
-          <h2>Report</h2>
+          <h2>{task.state === "blocked" ? "Question" : "Report"}</h2>
           <div className="text">{task.report}</div>
         </section>
       )}
@@ -61,6 +63,12 @@ export function TaskView({ id }) {
       <section>
         <h2>Thread</h2>
         <Conversation threadID={task.threadId} session={task.id} />
+        {followable.has(task.state) && (
+          <Composer
+            send={(c, text) => c.call("task.message", { id, text })}
+            placeholder={task.state === "blocked" ? "Answer the task's question" : "Ask the task for more"}
+          />
+        )}
       </section>
 
       {transcript.length > 0 && (

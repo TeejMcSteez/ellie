@@ -4,6 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestDelegation(t *testing.T) {
@@ -22,22 +23,27 @@ func TestDelegation(t *testing.T) {
 		t.Errorf("event %s, want %s", e.Topic, TopicDelegationUpdated)
 	}
 
+	// at is when the change happened on the remote gateway.
+	at := func(minute int) time.Time { return time.Date(2026, 12, 16, 9, minute, 0, 0, time.UTC) }
 	tests := []struct {
 		name  string
 		path  string
 		state State
+		at    time.Time
 		moved bool
 	}{
-		{"same state", "work", Queued, false},
-		{"another gateway's task of the same ID", "home", Working, false},
-		{"started", "work", Working, true},
-		{"waits for approval", "work", NeedsInput, true},
-		{"finished", "work", Done, true},
-		{"seen finished again", "work", Done, false},
-		{"after it finished", "work", Failed, false},
+		{"same state", "work", Queued, at(1), false},
+		{"another gateway's task of the same ID", "home", Working, at(1), false},
+		{"started", "work", Working, at(2), true},
+		{"waits for approval", "work", NeedsInput, at(3), true},
+		{"finished", "work", Done, at(4), true},
+		{"seen finished again", "work", Done, at(4), false},
+		{"an older change seen late", "work", Working, at(2), false},
+		{"picked up again by a follow-up", "work", Queued, at(5), true},
+		{"gone from its gateway, with no time", "work", Failed, time.Time{}, true},
 	}
 	for _, tt := range tests {
-		remote.State = tt.state
+		remote.State, remote.UpdatedAt = tt.state, tt.at
 		got, moved, err := f.svc.Track(ctx, tt.path, remote)
 		if err != nil || moved != tt.moved {
 			t.Fatalf("%s: Track = %+v, %v, %v; want moved %v", tt.name, got, moved, err, tt.moved)
@@ -49,7 +55,7 @@ func TestDelegation(t *testing.T) {
 		t.Errorf("OpenDelegations = %+v, %v; want none", open, err)
 	}
 	all, err := f.svc.Delegations(ctx, 0)
-	if err != nil || len(all) != 1 || all[0].State != Done {
+	if err != nil || len(all) != 1 || all[0].State != Failed {
 		t.Errorf("Delegations = %+v, %v", all, err)
 	}
 }

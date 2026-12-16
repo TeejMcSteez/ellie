@@ -37,6 +37,7 @@ const stub = http.createServer((req, res) => {
       if (lastUser?.content === "ask work") return call("start_task", { title: "Lab results", brief: "Read the results.", agent: "work/worker" });
       return text("Hello ", "from the stub.");
     }
+    if (last.role === "user" && last.content.includes("after 10")) return text("Lakeview Dental, ", "1:15 PM.");
     if (!msgs.some((m) => m.role === "tool")) return call("update_task", { steps: [{ text: "Search nearby", done: true }] });
     return text("Parkside Dental, ", "9:30 AM.");
   });
@@ -133,6 +134,10 @@ try {
   await until(() => $(".steps li.done"), "the task page shows the finished step");
   check($(".transcript"), "the task page lists what the agent did");
   check(!$(".task header button"), "a finished task offers no cancel button");
+  type($(".task .composer textarea"), "Only Saturdays after 10.");
+  $(".task .composer").requestSubmit();
+  await until(() => [...doc.querySelectorAll(".task .message.user .text")].some((e) => e.textContent === "Only Saturdays after 10."), "a follow-up shows in the task's thread");
+  await until(() => $(".report .text")?.textContent.includes("Lakeview Dental"), "the task runs again and its new report shows");
 
   w.location.hash = "#/routines";
   await until(() => $(".routines .empty"), "the routines page opens, empty");

@@ -11,8 +11,8 @@ import (
 )
 
 const createDelegation = `-- name: CreateDelegation :exec
-INSERT INTO delegations (id, path, task_id, title, agent, state, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO delegations (id, path, task_id, title, agent, state, seen_at, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type CreateDelegationParams struct {
@@ -22,6 +22,7 @@ type CreateDelegationParams struct {
 	Title     string
 	Agent     string
 	State     string
+	SeenAt    int64
 	CreatedAt int64
 	UpdatedAt int64
 }
@@ -34,6 +35,7 @@ func (q *Queries) CreateDelegation(ctx context.Context, arg CreateDelegationPara
 		arg.Title,
 		arg.Agent,
 		arg.State,
+		arg.SeenAt,
 		arg.CreatedAt,
 		arg.UpdatedAt,
 	)
@@ -41,7 +43,7 @@ func (q *Queries) CreateDelegation(ctx context.Context, arg CreateDelegationPara
 }
 
 const delegation = `-- name: Delegation :one
-SELECT id, path, task_id, title, agent, state, created_at, updated_at FROM delegations WHERE id = ?
+SELECT id, path, task_id, title, agent, state, created_at, updated_at, seen_at FROM delegations WHERE id = ?
 `
 
 func (q *Queries) Delegation(ctx context.Context, id string) (Delegation, error) {
@@ -56,12 +58,13 @@ func (q *Queries) Delegation(ctx context.Context, id string) (Delegation, error)
 		&i.State,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.SeenAt,
 	)
 	return i, err
 }
 
 const delegationOf = `-- name: DelegationOf :one
-SELECT id, path, task_id, title, agent, state, created_at, updated_at FROM delegations WHERE path = ? AND task_id = ?
+SELECT id, path, task_id, title, agent, state, created_at, updated_at, seen_at FROM delegations WHERE path = ? AND task_id = ?
 `
 
 type DelegationOfParams struct {
@@ -81,12 +84,13 @@ func (q *Queries) DelegationOf(ctx context.Context, arg DelegationOfParams) (Del
 		&i.State,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.SeenAt,
 	)
 	return i, err
 }
 
 const delegationsNotIn = `-- name: DelegationsNotIn :many
-SELECT id, path, task_id, title, agent, state, created_at, updated_at FROM delegations WHERE state NOT IN (/*SLICE:states*/?) ORDER BY created_at, rowid
+SELECT id, path, task_id, title, agent, state, created_at, updated_at, seen_at FROM delegations WHERE state NOT IN (/*SLICE:states*/?) ORDER BY created_at, rowid
 `
 
 func (q *Queries) DelegationsNotIn(ctx context.Context, states []string) ([]Delegation, error) {
@@ -117,6 +121,7 @@ func (q *Queries) DelegationsNotIn(ctx context.Context, states []string) ([]Dele
 			&i.State,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.SeenAt,
 		); err != nil {
 			return nil, err
 		}
@@ -132,7 +137,7 @@ func (q *Queries) DelegationsNotIn(ctx context.Context, states []string) ([]Dele
 }
 
 const recentDelegations = `-- name: RecentDelegations :many
-SELECT id, path, task_id, title, agent, state, created_at, updated_at FROM delegations ORDER BY updated_at DESC, rowid DESC LIMIT ?
+SELECT id, path, task_id, title, agent, state, created_at, updated_at, seen_at FROM delegations ORDER BY updated_at DESC, rowid DESC LIMIT ?
 `
 
 func (q *Queries) RecentDelegations(ctx context.Context, limit int64) ([]Delegation, error) {
@@ -153,6 +158,7 @@ func (q *Queries) RecentDelegations(ctx context.Context, limit int64) ([]Delegat
 			&i.State,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.SeenAt,
 		); err != nil {
 			return nil, err
 		}
@@ -168,12 +174,13 @@ func (q *Queries) RecentDelegations(ctx context.Context, limit int64) ([]Delegat
 }
 
 const setDelegationState = `-- name: SetDelegationState :execrows
-UPDATE delegations SET state = ?1, updated_at = ?2
-WHERE id = ?3 AND state = ?4
+UPDATE delegations SET state = ?1, seen_at = ?2, updated_at = ?3
+WHERE id = ?4 AND state = ?5
 `
 
 type SetDelegationStateParams struct {
 	To        string
+	SeenAt    int64
 	UpdatedAt int64
 	ID        string
 	From      string
@@ -183,6 +190,7 @@ type SetDelegationStateParams struct {
 func (q *Queries) SetDelegationState(ctx context.Context, arg SetDelegationStateParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setDelegationState,
 		arg.To,
+		arg.SeenAt,
 		arg.UpdatedAt,
 		arg.ID,
 		arg.From,

@@ -13,9 +13,30 @@ import (
 
 // fakeTasks records what the tools asked for.
 type fakeTasks struct {
-	started []startTaskInput
-	steps   map[string][]Step
-	err     error
+	started   []startTaskInput
+	messages  []messageTaskInput
+	steps     map[string][]Step
+	questions map[string]string
+	err       error
+}
+
+func (f *fakeTasks) MessageTask(_ context.Context, gateway, taskID, text string) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	f.messages = append(f.messages, messageTaskInput{TaskID: taskID, Gateway: gateway, Text: text})
+	return "Sent; task " + taskID + " runs again.", nil
+}
+
+func (f *fakeTasks) Ask(_ context.Context, taskID, question string) error {
+	if f.err != nil {
+		return f.err
+	}
+	if f.questions == nil {
+		f.questions = make(map[string]string)
+	}
+	f.questions[taskID] = question
+	return nil
 }
 
 func (f *fakeTasks) StartTask(_ context.Context, title, brief, agent string) (string, error) {
@@ -102,5 +123,60 @@ func TestMemoryWrite(t *testing.T) {
 	}
 	if mem.text != "Prefers aisle seats." {
 		t.Errorf("notes = %q", mem.text)
+	}
+}
+
+func TestMessageTask(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    []messageTaskInput
+		isError bool
+	}{
+		{
+			name:  "on this gateway",
+			input: `{"task_id":"tsk_1","text":"Saturday works too."}`,
+			want:  []messageTaskInput{{TaskID: "tsk_1", Text: "Saturday works too."}},
+		},
+		{
+			name:  "on a gateway below",
+			input: `{"task_id":"tsk_2","gateway":"work","text":"Use the 2025 numbers."}`,
+			want:  []messageTaskInput{{TaskID: "tsk_2", Gateway: "work", Text: "Use the 2025 numbers."}},
+		},
+		{name: "no text", input: `{"task_id":"tsk_1","text":"  "}`, isError: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tasks := &fakeTasks{}
+			res, err := call(t, MessageTask(tasks), tt.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.IsError != tt.isError || !reflect.DeepEqual(tasks.messages, tt.want) {
+				t.Errorf("result %+v, sent %+v; want error %v and %+v", res, tasks.messages, tt.isError, tt.want)
+			}
+		})
+	}
+
+	tasks := &fakeTasks{err: errors.New("task tsk_1 is working")}
+	if _, err := call(t, MessageTask(tasks), `{"task_id":"tsk_1","text":"x"}`); err == nil {
+		t.Error("message_task hid the service's error")
+	}
+}
+
+func TestWaitForReply(t *testing.T) {
+	tasks := &fakeTasks{}
+	tl := WaitForReply(tasks, "tsk_9")
+	res, err := call(t, tl, `{"question":"Which day suits you?"}`)
+	if err != nil || res.IsError {
+		t.Fatalf("result %+v, %v", res, err)
+	}
+	if got := tasks.questions["tsk_9"]; got != "Which day suits you?" {
+		t.Errorf("question for tsk_9 = %q", got)
+	}
+
+	res, err = call(t, tl, `{"question":""}`)
+	if err != nil || !res.IsError {
+		t.Errorf("empty question: result %+v, %v; want an error result", res, err)
 	}
 }

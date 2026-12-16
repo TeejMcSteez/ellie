@@ -35,17 +35,21 @@ const (
 	Queued     State = "queued"      // waiting for a free run slot
 	Working    State = "working"     // an agent is running it
 	NeedsInput State = "needs_input" // its run waits for a person to approve a tool call
+	Blocked    State = "blocked"     // its agent asked a question; Report holds it
 	Done       State = "done"        // finished; Report holds the result
 	Failed     State = "failed"      // stopped by an error; Report says what went wrong
 	Canceled   State = "canceled"    // stopped by a person
 )
 
-// moves lists the legal moves out of each state. Done, Failed and Canceled
-// are final.
+// moves lists the legal moves out of each state. A follow-up queues a
+// blocked, done or failed task again; Canceled is final.
 var moves = map[State][]State{
 	Queued:     {Working, Failed, Canceled},
-	Working:    {NeedsInput, Done, Failed, Canceled},
+	Working:    {NeedsInput, Blocked, Done, Failed, Canceled},
 	NeedsInput: {Working, Failed, Canceled},
+	Blocked:    {Queued, Canceled},
+	Done:       {Queued},
+	Failed:     {Queued},
 }
 
 // CanMove reports whether a task may move from one state to another.
@@ -53,9 +57,11 @@ func CanMove(from, to State) bool {
 	return slices.Contains(moves[from], to)
 }
 
-// Final reports whether no move leads out of s.
-func (s State) Final() bool {
-	return s == Done || s == Failed || s == Canceled
+// Stopped reports whether a task in state s has no run going or waiting to
+// start, so its report says where it stands: blocked, done, failed or
+// canceled.
+func (s State) Stopped() bool {
+	return s == Blocked || s == Done || s == Failed || s == Canceled
 }
 
 // Step is one line of a task's plan.
@@ -157,11 +163,11 @@ func (s *Service) Transition(ctx context.Context, id string, to State) (Task, er
 	})
 }
 
-// Finish moves a task to a final state with its report and publishes
-// task.updated. It fails like Transition.
+// Finish stops a task in to, one of the states that Stopped reports, with
+// its report, and publishes task.updated. It fails like Transition.
 func (s *Service) Finish(ctx context.Context, id string, to State, report string) (Task, error) {
-	if !to.Final() {
-		return Task{}, fmt.Errorf("task: finish %s in state %s, which is not final", id, to)
+	if !to.Stopped() {
+		return Task{}, fmt.Errorf("task: finish %s in state %s, in which a task does not stop", id, to)
 	}
 	return s.move(ctx, id, to, func(from State) (store.Task, error) {
 		return s.store.FinishTask(ctx, id, string(from), string(to), report)
@@ -183,15 +189,15 @@ func (s *Service) move(ctx context.Context, id string, to State, write func(from
 	return s.publish(TopicUpdated, row)
 }
 
-// SetSteps replaces the steps of a task that is not final, and publishes
+// SetSteps replaces the steps of a task that has not stopped, and publishes
 // task.updated.
 func (s *Service) SetSteps(ctx context.Context, id string, steps []Step) (Task, error) {
 	current, err := s.Get(ctx, id)
 	if err != nil {
 		return Task{}, err
 	}
-	if current.State.Final() {
-		return Task{}, protocol.Errorf(protocol.CodeConflict, "task %s is %s; its steps can no longer change", id, current.State)
+	if current.State.Stopped() {
+		return Task{}, protocol.Errorf(protocol.CodeConflict, "task %s is %s; its steps change only while it runs", id, current.State)
 	}
 	rows := make([]store.Step, len(steps))
 	for i, st := range steps {

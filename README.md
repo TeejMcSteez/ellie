@@ -25,7 +25,8 @@ ellie chat "Find me a dentist open on Saturdays."
 
 ## Docs
 
-- [GUIDE.md](docs/GUIDE.md): config, routines, child gateways and other machines.
+- [GUIDE.md](docs/GUIDE.md): config, follow-ups, routines, child gateways and
+  other machines.
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md): the parts, their Go interfaces, the
   package rules, and how to add a vendor SDK.
 - [API.md](docs/API.md): the protocol, every method and event, sign-in.

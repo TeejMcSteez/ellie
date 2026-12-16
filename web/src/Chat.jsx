@@ -10,7 +10,10 @@ export function MainChat() {
   return (
     <section className="chat">
       <Conversation threadID="" session={mainSession} />
-      <Composer />
+      <Composer
+        send={(conn, text) => conn.call("chat.send", { text })}
+        placeholder="Message Ellie"
+      />
     </section>
   );
 }
@@ -74,9 +77,10 @@ function Message({ author, text, time, writing }) {
   );
 }
 
-// Composer sends a message to the main chat. A message that fails to send
-// stays in the box, so nothing typed is lost and nothing is sent twice.
-function Composer() {
+// Composer is the message box under a conversation; send makes the call
+// with what was typed. A message that fails to send stays in the box, so
+// nothing typed is lost and nothing is sent twice.
+export function Composer({ send: call, placeholder }) {
   const conn = useConnection();
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -87,7 +91,7 @@ function Composer() {
     if (text.trim() === "" || busy) return;
     setBusy(true);
     try {
-      await conn.call("chat.send", { text });
+      await call(conn, text);
       setText("");
       setError(null);
     } catch (err) {
@@ -108,7 +112,7 @@ function Composer() {
         value={text}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={onKeyDown}
-        placeholder="Message Ellie"
+        placeholder={placeholder}
         aria-label="Message"
         rows={3}
       />

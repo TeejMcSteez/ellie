@@ -63,6 +63,12 @@ func (b below) StartTask(ctx context.Context, path, title, brief, agentName stri
 	return t, err
 }
 
+func (b below) MessageTask(ctx context.Context, path, id, text string) (task.Task, error) {
+	var t task.Task
+	err := b.call(ctx, protocol.Path(path), MethodTaskMessage, TaskMessageParams{ID: id, Text: text}, &t)
+	return t, err
+}
+
 func (b below) Task(ctx context.Context, path, id string) (task.Task, error) {
 	var r TaskGetResult
 	err := b.call(ctx, protocol.Path(path), MethodTaskGet, IDParams{ID: id}, &r)

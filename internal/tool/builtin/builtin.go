@@ -15,9 +15,11 @@ import (
 
 // Names of the built-in tools, as agents are configured with them.
 const (
-	NameStartTask   = "start_task"
-	NameUpdateTask  = "update_task"
-	NameMemoryWrite = "memory_write"
+	NameStartTask    = "start_task"
+	NameMessageTask  = "message_task"
+	NameUpdateTask   = "update_task"
+	NameWaitForReply = "wait_for_reply"
+	NameMemoryWrite  = "memory_write"
 )
 
 // Step is one line of a task's plan.
@@ -31,8 +33,15 @@ type Tasks interface {
 	// StartTask queues a task for the named agent and returns a few words
 	// that name it, such as its ID.
 	StartTask(ctx context.Context, title, brief, agent string) (string, error)
+	// MessageTask sends text to a task that has stopped, which runs again
+	// with it, and returns a few words that say so. gateway is the path of
+	// the gateway below that runs the task, or "" for this one.
+	MessageTask(ctx context.Context, gateway, taskID, text string) (string, error)
 	// SetSteps replaces a task's steps.
 	SetSteps(ctx context.Context, taskID string, steps []Step) error
+	// Ask records question as what a task waits for. The task stops, waiting
+	// for a reply, when its run ends.
+	Ask(ctx context.Context, taskID, question string) error
 }
 
 // Memory is what memory_write needs.
@@ -72,6 +81,74 @@ func StartTask(tasks Tasks, agents []string) tool.Tool {
 			return tool.Result{}, err
 		}
 		return tool.Result{Content: fmt.Sprintf("Started task %s.", id)}, nil
+	})
+}
+
+type messageTaskInput struct {
+	TaskID  string `json:"task_id"`
+	Gateway string `json:"gateway"`
+	Text    string `json:"text"`
+}
+
+// MessageTask returns message_task, which sends a follow-up to a task that
+// is done, failed or waiting for a reply, so that its agent picks it up
+// again.
+func MessageTask(tasks Tasks) tool.Tool {
+	spec := tool.Spec{
+		Name: NameMessageTask,
+		Description: "Send a follow-up to a task that has stopped: one that is done, failed, or waiting for a reply to its question. " +
+			"Its agent reads your message after everything it did so far and carries on; its new report comes back to you like the first. " +
+			"For a task on another gateway, give that gateway's path as start_task told you.",
+		InputSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"task_id": {"type": "string", "description": "The task's ID."},
+				"gateway": {"type": "string", "description": "The path of the gateway that runs the task, such as work; leave it out for a task on this gateway."},
+				"text": {"type": "string", "description": "What the agent should know or do next: an answer to its question, a correction or more work."}
+			},
+			"required": ["task_id", "text"],
+			"additionalProperties": false
+		}`),
+	}
+	return tool.Func(spec, func(ctx context.Context, in messageTaskInput) (tool.Result, error) {
+		if strings.TrimSpace(in.Text) == "" {
+			return tool.Result{Content: "The follow-up has no text.", IsError: true}, nil
+		}
+		what, err := tasks.MessageTask(ctx, in.Gateway, in.TaskID, in.Text)
+		if err != nil {
+			return tool.Result{}, err
+		}
+		return tool.Result{Content: what}, nil
+	})
+}
+
+type waitForReplyInput struct {
+	Question string `json:"question"`
+}
+
+// WaitForReply returns wait_for_reply, with which the agent running the task
+// with ID taskID asks a question and stops the task until it is answered.
+func WaitForReply(tasks Tasks, taskID string) tool.Tool {
+	spec := tool.Spec{
+		Name: NameWaitForReply,
+		Description: "Ask whoever gave you this task a question you cannot go on without, and stop the task until they answer. " +
+			"Ask one clear question, then end your turn with a short note of where the work stands. " +
+			"When the answer comes you carry on from here, with everything you did so far.",
+		InputSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {"question": {"type": "string"}},
+			"required": ["question"],
+			"additionalProperties": false
+		}`),
+	}
+	return tool.Func(spec, func(ctx context.Context, in waitForReplyInput) (tool.Result, error) {
+		if strings.TrimSpace(in.Question) == "" {
+			return tool.Result{Content: "The question is empty.", IsError: true}, nil
+		}
+		if err := tasks.Ask(ctx, taskID, in.Question); err != nil {
+			return tool.Result{}, err
+		}
+		return tool.Result{Content: "Saved your question. Now end your turn with a short note of where the work stands."}, nil
 	})
 }
 

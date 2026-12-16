@@ -64,7 +64,7 @@ func (r routineTasks) Finished(ctx context.Context, id string) (bool, error) {
 	if protocol.CodeOf(err) == protocol.CodeNotFound {
 		return true, nil
 	}
-	return t.State.Final(), err
+	return t.State.Stopped(), err
 }
 
 // routineTools lets agents manage routines through the routine tools, with

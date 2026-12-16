@@ -112,7 +112,7 @@ nav .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .badge { font-size: 0.75rem; padding: 0.05rem 0.45rem; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
 .badge.working, .badge.queued { color: var(--accent); border-color: var(--accent); }
-.badge.needs_input { color: var(--warn); border-color: var(--warn); }
+.badge.needs_input, .badge.blocked { color: var(--warn); border-color: var(--warn); }
 .badge.failed { color: var(--bad); border-color: var(--bad); }
 
 /* Conversations */

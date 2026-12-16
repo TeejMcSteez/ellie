@@ -189,12 +189,12 @@ type Task struct {
     ThreadID         string
     State            State
     Steps            []Step
-    Report           string // the worker's final answer, shown to the coordinator
+    Report           string // the worker's final answer, or its question while blocked
 }
 
 func (s *Service) Create(ctx context.Context, in CreateInput) (Task, error)
 func (s *Service) Transition(ctx context.Context, id string, to State) (Task, error)            // rejects illegal moves
-func (s *Service) Finish(ctx context.Context, id string, to State, report string) (Task, error) // done, failed or canceled
+func (s *Service) Finish(ctx context.Context, id string, to State, report string) (Task, error) // blocked, done, failed or canceled
 ```
 
 A task always runs in the gateway that owns its agent, so its thread, transcript and approvals live there. The coordinator reaches agents below its gateway by name: `start_task` offers this gateway's workers and, for every gateway below that is up when the run starts, each of its workers as path and name, such as `work/researcher`. Agent names therefore cannot contain `/`, which config checks. Starting one calls `task.create` on that gateway and stores a delegation in the parent:
@@ -204,7 +204,9 @@ A task always runs in the gateway that owns its agent, so its thread, transcript
 | What the parent keeps | One row per delegated task: the gateway's path, its task ID, title, agent and the last state heard. The task itself stays in the child. |
 | How the parent hears | The child's `task.updated` events, which reach the parent with their source path. The dispatcher's `Watch` matches them to delegations by path and task ID. |
 | Missed events | A child that was down, or a parent that restarted, misses events. `Watch` asks each gateway below about every unfinished delegation when it starts and once a minute after. A child that no longer has the task fails the delegation; one that cannot be reached is asked again later. |
-| Reporting | When a delegation moves to `done` or `failed`, the parent posts the child's report in its main conversation and starts its coordinator, as for a local task. A task canceled is not reported. The record moves with a compare-and-set, so an event and a catch-up that race report it once. |
+| Order | The delegation keeps the child's `updatedAt` of the last state it took, and an event or answer older than that is ignored, so a slow catch-up cannot undo a newer state. |
+| Follow-ups | `message_task` with the gateway's path sends `task.message` to the child and opens the delegation again, so the next report comes back as the first did. A follow-up sent on the child directly, while the parent counts the task as finished, is not reported to the parent. |
+| Reporting | When a delegation moves to `blocked`, `done` or `failed`, the parent posts the child's report in its main conversation and starts its coordinator, as for a local task. A task canceled is not reported. The record moves with a compare-and-set, so an event and a catch-up that race report it once. |
 | What the child knows | Nothing about the parent. To the child it is a task created through `task.create`, like one the person started. |
 
 The parent lists its delegations with `delegation.list` and publishes `delegation.updated`; the web UI shows them under the task list as "On other gateways", and opening one switches the picker to that gateway.
@@ -215,16 +217,21 @@ stateDiagram-v2
   queued --> working: run slot free
   working --> needs_input: approval asked
   needs_input --> working: you decide
+  working --> blocked: worker asked a question
   working --> done
   working --> failed
   needs_input --> failed: Ellie stopped
   queued --> failed: no agent to run it
+  blocked --> queued: follow-up
+  done --> queued: follow-up
+  failed --> queued: follow-up
   queued --> canceled
   working --> canceled
   needs_input --> canceled
+  blocked --> canceled
 ```
 
-A move is checked against this diagram and then written with a compare-and-set on the old state, so two callers racing to move one task cannot both win. A `blocked` state (waiting on someone else) is left out of v1 because nothing sets it yet; it comes with `message_task`, when a finished task can be picked up again.
+A move is checked against this diagram and then written with a compare-and-set on the old state, so two callers racing to move one task cannot both win. `blocked`, `done`, `failed` and `canceled` are the states a run stops in; all but `canceled` take a follow-up, which queues the task again with the follow-up added to its transcript, so the worker carries on with everything it did before.
 
 ### Agent runner (`internal/agent`)
 
@@ -303,7 +310,7 @@ func (g *Gate) Wait(ctx context.Context, callID string) (approved bool, err erro
 func (g *Gate) Decide(callID string, approve bool) error
 ```
 
-When a tool has `NeedsApproval`, the loop publishes `approval.requested`, `dispatch` moves the task to `needs_input`, and the run blocks until `run.approve` or `run.deny` arrives or the run is canceled. While it waits, the run manager keeps the call in a list that `run.pending` returns; for that, `agent.Input.Approve` receives the whole tool call, not only its ID. Built-in tools so far, in `tool/builtin`: `start_task` for the coordinator, `update_task` (set the task's steps) for workers, `memory_write` (replace the notes), and `list_routines`, `save_routine` and `delete_routine` (which needs approval) for whichever agents the config gives them to. Each takes a small interface that `dispatch` fills, and the task tools are bound to the run's own task, so a worker cannot touch another task. Still to come: `message_task`, which sends a follow-up to a task and brings back the `blocked` state, and `http_fetch`, which needs approval.
+When a tool has `NeedsApproval`, the loop publishes `approval.requested`, `dispatch` moves the task to `needs_input`, and the run blocks until `run.approve` or `run.deny` arrives or the run is canceled. While it waits, the run manager keeps the call in a list that `run.pending` returns; for that, `agent.Input.Approve` receives the whole tool call, not only its ID. Built-in tools so far, in `tool/builtin`: `start_task` for the coordinator, `update_task` (set the task's steps) for workers, `message_task` (send a follow-up to a task, here or below) for the coordinator, `wait_for_reply` (stop with a question) for workers, `memory_write` (replace the notes), and `list_routines`, `save_routine` and `delete_routine` (which needs approval) for whichever agents the config gives them to. Each takes a small interface that `dispatch` fills, and the task tools are bound to the run's own task, so a worker cannot touch another task. Still to come: `http_fetch`, which needs approval.
 
 ### Dispatch (`internal/dispatch`)
 
@@ -313,9 +320,10 @@ When a tool has `NeedsApproval`, the loop publishes `approval.requested`, `dispa
 | --- | --- | --- | --- |
 | You send a message in the main conversation | `main` | the coordinator, with the newest 50 main-conversation messages as history | posted as its reply in the main conversation |
 | A task is created (by the coordinator's `start_task` or by `task.create`) | the task's ID | the task's worker, with the task's transcript as history, starting from the brief | becomes the task's report and is posted in the task's thread |
-| A task finishes or fails | `main` | the coordinator again, after a note from Ellie with the report is posted in the main conversation | posted as its reply, so it can tell you |
+| A task finishes, fails or stops with a question | `main` | the coordinator again, after a note from Ellie with the report or question is posted in the main conversation | posted as its reply, so it can tell you |
+| A follow-up arrives, from you with `task.message` or from the coordinator's `message_task` | the task's ID | the task's worker again, with the follow-up as the newest turn of its transcript | as for a new task |
 
-There is no `reply` or `finish_task` tool: an agent's final answer is its reply or its report, which leaves the model one less thing to get wrong. The gateway's notes are added to every agent's system prompt. In the coordinator's history, messages from Ellie (such as task reports) go in the person's turn, marked as not from the person, because a report can carry text the worker read on the web. A coordinator run that would only reread what an earlier run read is skipped, and if its own last reply is the newest message (because messages arrived while it was writing), the history ends with a note asking it to answer whatever that reply missed.
+There is no `reply` or `finish_task` tool: an agent's final answer is its reply or its report, which leaves the model one less thing to get wrong. `wait_for_reply` follows the same idea: it only saves the question, the run ends as usual, and the task stops as `blocked` with the question as its report instead of `done`. A follow-up you send reaches the worker marked as from you; one from the coordinator comes unmarked, as the coordinator wrote it. Both are also posted in the task's thread. The gateway's notes are added to every agent's system prompt. In the coordinator's history, messages from Ellie (such as task reports) go in the person's turn, marked as not from the person, because a report can carry text the worker read on the web. A coordinator run that would only reread what an earlier run read is skipped, and if its own last reply is the newest message (because messages arrived while it was writing), the history ends with a note asking it to answer whatever that reply missed.
 
 At start, `Recover` fails the tasks a previous process left `working` or `needs_input` (their runs are gone) and queues the `queued` ones again. Canceling a task finishes it as `canceled` and stops its run; a task you cancel is not reported back to the coordinator.
 
@@ -443,7 +451,7 @@ internal/
     fake/              scripted provider for tests
     providertest/      contract suite every Provider must pass
   tool/                Tool interface, Func helper, registry, approval gate
-    builtin/           start_task, update_task, memory_write, the routine tools; later message_task, http_fetch
+    builtin/           start_task, update_task, message_task, wait_for_reply, memory_write, the routine tools
   agent/               Runner interface and the built-in Loop
   run/                 run Manager: pool, per-session queue, cancellation
   dispatch/            who answers what: coordinator and worker runs, their history and reports
@@ -527,8 +535,8 @@ providers:
   personal: { kind: anthropic, api_key: "${PERSONAL_API_KEY}" }
   local:    { kind: ollama, base_url: http://127.0.0.1:11434 }
 agents:
-  coordinator: { provider: personal, model: "${COORDINATOR_MODEL}", tools: [start_task, memory_write, list_routines, save_routine, delete_routine] }
-  worker:      { provider: local, model: "${WORKER_MODEL}", tools: [update_task], max_turns: 30 }
+  coordinator: { provider: personal, model: "${COORDINATOR_MODEL}", tools: [start_task, message_task, memory_write, list_routines, save_routine, delete_routine] }
+  worker:      { provider: local, model: "${WORKER_MODEL}", tools: [update_task, wait_for_reply], max_turns: 30 }
 ```
 
 An agent may set `prompt` to replace Ellie's default system prompt for its role, and `max_tokens`. Provider kinds are `anthropic`, `openai` (any OpenAI-compatible endpoint, with `base_url`) and `ollama`. `config` checks what it can on its own (kinds, keys, that every agent's provider exists and the coordinator is defined); tool names are checked by `dispatch` when the gateway starts. A gateway's children are listed by ID; `inline` children run in the same process (stage 8) and `remote` ones on another machine (stage 9):
