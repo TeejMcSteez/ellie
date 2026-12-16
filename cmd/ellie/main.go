@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -102,12 +103,21 @@ func (e env) flags(name string) *flag.FlagSet {
 	return fs
 }
 
-// serve runs a gateway until ctx ends.
+// serve runs a gateway until ctx ends. The first time, when there is no
+// config file yet, it writes a starter one.
 func (e env) serve(ctx context.Context, args []string) error {
 	fs := e.flags("serve")
 	path := fs.String("config", "ellie.yaml", "the gateway's config file")
 	newSetup := fs.Bool("setup", false, "print a new setup token even if someone has signed in before")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	switch err := config.WriteStarter(*path); {
+	case err == nil:
+		if _, err := fmt.Fprintf(e.stderr, "Wrote a starter config to %s. It runs both agents on Ollama with the model named in %s.\n", *path, config.StarterModelEnv); err != nil {
+			return err
+		}
+	case !errors.Is(err, iofs.ErrExist):
 		return err
 	}
 	cfg, err := config.Load(*path)

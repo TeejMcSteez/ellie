@@ -1,0 +1,33 @@
+id: root
+# listen: 127.0.0.1:7420
+# data_dir: ~/.ellie/root
+# coordinator: coordinator
+
+providers:
+  local:
+    kind: ollama
+    # base_url: http://127.0.0.1:11434
+  # anthropic:
+  #   kind: anthropic
+  #   api_key: ${ANTHROPIC_API_KEY}
+  # openai:
+  #   kind: openai
+  #   api_key: ${OPENAI_API_KEY}
+  # compatible:
+  #   kind: openai
+  #   base_url: http://127.0.0.1:8080/v1
+
+agents:
+  coordinator:
+    provider: local
+    model: ${ELLIE_MODEL}
+    tools: [start_task, memory_write]
+    # prompt: You are Ellie, a personal assistant.
+    # max_turns: 25
+    # max_tokens: 4096
+  worker:
+    provider: local
+    model: ${ELLIE_MODEL}
+    tools: [update_task]
+    # max_turns: 25
+    # max_tokens: 4096
