@@ -1,6 +1,7 @@
 package archtest
 
-// ModuleRules are the dependency rules from docs/DESIGN.md, section 4.
+// ModuleRules are the dependency rules from docs/ARCHITECTURE.md, under
+// "Package layout and dependency rules".
 // Arrows point down only: domain packages never import the gateway, the
 // server or the run manager, and the agent core (provider, tool, agent)
 // imports nothing outside itself. Add a package here when you create it.

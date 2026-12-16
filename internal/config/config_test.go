@@ -183,20 +183,20 @@ func TestLoadRelativeDataDir(t *testing.T) {
 	}
 }
 
-// TestReadmeExample keeps the README's config example valid.
-func TestReadmeExample(t *testing.T) {
-	readme, err := os.ReadFile("../../README.md")
+// TestGuideExample keeps the guide's first config example valid.
+func TestGuideExample(t *testing.T) {
+	guide, err := os.ReadFile("../../docs/GUIDE.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, rest, ok := strings.Cut(string(readme), "```yaml\n")
+	_, rest, ok := strings.Cut(string(guide), "```yaml\n")
 	example, _, ok2 := strings.Cut(rest, "```")
 	if !ok || !ok2 {
-		t.Fatal("README has no yaml example")
+		t.Fatal("the guide has no yaml example")
 	}
 	anything := func(name string) (string, bool) { return "value-of-" + name, true }
 	if _, err := Parse([]byte(example), anything); err != nil {
-		t.Errorf("README example: %v", err)
+		t.Errorf("the guide's example: %v", err)
 	}
 }
 

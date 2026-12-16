@@ -1,5 +1,5 @@
 // Command ellie runs an Ellie gateway and talks to one from the command
-// line. The design is in docs/DESIGN.md.
+// line. How Ellie is built is in docs/ARCHITECTURE.md.
 package main
 
 import (

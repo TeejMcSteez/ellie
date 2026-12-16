@@ -1,6 +1,7 @@
-// Package archtest checks the package dependency rules from docs/DESIGN.md,
-// section 4. The rules live in rules.go; the test in this package fails the
-// build when any non-test file imports a module package it is not allowed to.
+// Package archtest checks the package dependency rules in
+// docs/ARCHITECTURE.md. The rules live in rules.go; the test in this
+// package fails the build when any non-test file imports a module package
+// it is not allowed to.
 //
 // archtest imports no other package in this module.
 package archtest

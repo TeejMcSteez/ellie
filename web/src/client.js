@@ -1,5 +1,5 @@
 // The connection to the gateway: one WebSocket that carries method calls and
-// events, as described in docs/DESIGN.md under "Protocol".
+// events, as described in docs/API.md under "Protocol".
 //
 // A call is sent once. If the connection drops before the answer comes, the
 // call fails with "connection lost" and is never sent again, because the
