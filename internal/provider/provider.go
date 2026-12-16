@@ -99,8 +99,8 @@ type Delta struct {
 
 // Usage counts the tokens of one request.
 type Usage struct {
-	InputTokens  int
-	OutputTokens int
+	InputTokens  int `json:"inputTokens"`
+	OutputTokens int `json:"outputTokens"`
 }
 
 // Error is an error returned by a model API.

@@ -213,7 +213,7 @@ func (s *Service) List(ctx context.Context, threadID string, page Page) ([]Messa
 ### Tasks (`internal/task`)
 
 ```go
-type State string // queued, working, needs_input, blocked, done, failed, canceled
+type State string // queued, working, needs_input, done, failed, canceled
 
 type Task struct {
     ID, Title, Brief string
@@ -221,11 +221,12 @@ type Task struct {
     ThreadID         string
     State            State
     Steps            []Step
-    Report           string // final result, shown to the coordinator
+    Report           string // the worker's final answer, shown to the coordinator
 }
 
 func (s *Service) Create(ctx context.Context, in CreateInput) (Task, error)
-func (s *Service) Transition(ctx context.Context, id string, to State, note string) (Task, error) // rejects illegal moves
+func (s *Service) Transition(ctx context.Context, id string, to State) (Task, error)            // rejects illegal moves
+func (s *Service) Finish(ctx context.Context, id string, to State, report string) (Task, error) // done, failed or canceled
 ```
 
 A task always runs in the gateway that owns its agent. When the coordinator starts a task in a child, the parent stores a small delegation record (child path, child task ID, thread to report to) so it can match the child's `task.updated` event to the conversation that asked for it. The child needs no knowledge of the parent for this.
@@ -234,16 +235,17 @@ A task always runs in the gateway that owns its agent. When the coordinator star
 stateDiagram-v2
   [*] --> queued
   queued --> working: run slot free
-  working --> needs_input: question or approval
-  needs_input --> working: you answer
-  working --> blocked: waits on someone else
-  blocked --> working
+  working --> needs_input: approval asked
+  needs_input --> working: you decide
   working --> done
   working --> failed
+  needs_input --> failed: Ellie stopped
   queued --> canceled
   working --> canceled
   needs_input --> canceled
 ```
+
+A move is checked against this diagram and then written with a compare-and-set on the old state, so two callers racing to move one task cannot both win. A `blocked` state (waiting on someone else) is left out of v1 because nothing sets it yet; it comes with `message_task`, when a finished task can be picked up again.
 
 ### Agent runner (`internal/agent`)
 
@@ -281,7 +283,22 @@ type Result struct {
 
 ### Run management (`internal/run`)
 
-`run.Manager` decides when runs start: a gateway-wide semaphore (default 4 concurrent runs), one active run per session with later input queued behind it, and a cancel function per run so `task.cancel` or `run.stop` aborts the model request and any running tool.
+```go
+type Job struct {
+    Session string       // "main" or a task ID; jobs in one session never overlap
+    Runner  agent.Runner
+    Start   func(ctx context.Context) (agent.Input, error)          // called when a slot is free
+    Waiting func(ctx context.Context, waiting bool)                  // optional: an approval is pending, or decided
+    Finish  func(ctx context.Context, res agent.Result, err error)  // always called once a job has started
+}
+
+func (m *Manager) Run(ctx context.Context) error // starts jobs until ctx ends, then stops them and waits for Finish
+func (m *Manager) Submit(job Job) error
+func (m *Manager) Stop(session string) bool
+func (m *Manager) Decide(callID string, approve bool) error // run.approve and run.deny
+```
+
+`run.Manager` decides when runs start: a gateway-wide limit (default 4 concurrent runs), one active run per session, and a cancel function per run so `task.cancel` aborts the model request and any running tool. A session keeps at most one job waiting; a newer one replaces it, which is how three quick messages to the coordinator become one run that reads all three. The input is loaded by `Start` when the slot frees, not at submit time, for the same reason. `run` knows nothing about chats or tasks: those hooks are where the caller loads history and records the result. A panic in a run becomes that run's error. Each run gets an ID, and the agent's events are published with it as `run.delta`, `run.tool_call`, `approval.requested` and `run.tool_result`, between `run.started` and `run.finished`.
 
 ### Tools (`internal/tool`)
 
@@ -463,7 +480,7 @@ Rules, checked by a test in `internal/archtest` that parses every package's impo
 
 ### Persistence
 
-One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries, routines, memory, delegations, idempotency_keys, tokens; each build stage adds the tables it uses in a new migration. `store` returns its own plain row types and the errors `ErrNotFound` and `ErrConflict`; which task states exist and which moves are legal is decided in `task`, while `store` only refuses a move from a state the task is no longer in.
+One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries and memory so far; routines, delegations, idempotency_keys and tokens come with the stages that use them, each in a new migration. `store` returns its own plain row types and the errors `ErrNotFound` and `ErrConflict`; which task states exist and which moves are legal is decided in `task`, while `store` only refuses a move from a state the task is no longer in.
 
 ### Configuration
 
@@ -527,7 +544,7 @@ Adding either means one new package, one line in the registry in `cmd/ellie`, an
 
 - `gofmt`, `go vet`, `staticcheck` and `go test -race ./...` pass on every change; CI enforces them.
 - Doc comments on every exported identifier; package comment in `doc.go` says what the package owns and what it must not import.
-- Errors are wrapped with `%w` and context (`fmt.Errorf("task %s: transition to %s: %w", ...)`); sentinel errors for conditions callers branch on.
+- Errors are wrapped with `%w` and context (`fmt.Errorf("task %s: transition to %s: %w", ...)`); sentinel errors for conditions callers branch on. A service returns a `*protocol.Error` (not found, conflict, bad request) for a condition the person at the other end should see; anything else reaches them as `internal` and is logged.
 - Constructors take explicit dependencies (`New(cfg Config, deps Deps)`). No globals, no `init()` with side effects.
 - Table-driven tests; hand-written fakes instead of mocking frameworks; no live network calls in tests (providers use `httptest` with recorded responses).
 - No speculative abstractions or dead code: an interface exists only when there are two implementations or a test fake needs it.

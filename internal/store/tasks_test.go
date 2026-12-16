@@ -122,7 +122,7 @@ func TestSetTaskStateRace(t *testing.T) {
 	}
 }
 
-func TestSetTaskStepsAndReport(t *testing.T) {
+func TestSetTaskSteps(t *testing.T) {
 	s := openTest(t)
 	ctx := t.Context()
 	task := newTestTask(t, s, "Plan trip", "working")
@@ -144,18 +144,8 @@ func TestSetTaskStepsAndReport(t *testing.T) {
 		t.Errorf("steps after replacing = %+v, want %+v", got.Steps, shorter)
 	}
 
-	if got, err = s.SetTaskReport(ctx, task.ID, "Booked the 7:15."); err != nil {
-		t.Fatal(err)
-	}
-	if got.Report != "Booked the 7:15." || !reflect.DeepEqual(got.Steps, shorter) {
-		t.Errorf("after report: %+v", got)
-	}
-
 	if _, err := s.SetTaskSteps(ctx, "tsk_missing", steps); !errors.Is(err, ErrNotFound) {
 		t.Errorf("SetTaskSteps(missing) error = %v, want ErrNotFound", err)
-	}
-	if _, err := s.SetTaskReport(ctx, "tsk_missing", "x"); !errors.Is(err, ErrNotFound) {
-		t.Errorf("SetTaskReport(missing) error = %v, want ErrNotFound", err)
 	}
 }
 
@@ -174,5 +164,55 @@ func TestTasksInState(t *testing.T) {
 	}
 	if got, err := s.TasksInState(t.Context(), "done"); err != nil || len(got) != 0 {
 		t.Errorf("TasksInState(done) = %v, %v; want none", got, err)
+	}
+}
+
+func TestFinishTask(t *testing.T) {
+	s := openTest(t)
+	ctx := t.Context()
+	task := newTestTask(t, s, "Plan trip", "working")
+	if _, err := s.SetTaskSteps(ctx, task.ID, []Step{{Text: "Book", Done: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.FinishTask(ctx, task.ID, "working", "done", "Booked the 7:15.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "done" || got.Report != "Booked the 7:15." || len(got.Steps) != 1 {
+		t.Errorf("FinishTask = %+v, want done with the report and the step kept", got)
+	}
+
+	// A second finish loses the race and changes nothing.
+	if _, err := s.FinishTask(ctx, task.ID, "working", "failed", "too late"); !errors.Is(err, ErrConflict) {
+		t.Errorf("FinishTask again error = %v, want ErrConflict", err)
+	}
+	if again, _ := s.Task(ctx, task.ID); again.State != "done" || again.Report != "Booked the 7:15." {
+		t.Errorf("after a lost finish the task is %+v", again)
+	}
+	if _, err := s.FinishTask(ctx, "tsk_missing", "working", "done", "x"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("FinishTask(missing) error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRecentTasks(t *testing.T) {
+	s := openTest(t)
+	ctx := t.Context()
+	old := newTestTask(t, s, "old", "queued")
+	newer := newTestTask(t, s, "newer", "queued")
+	s.now = func() time.Time { return testTime.Add(time.Hour) }
+	if _, err := s.SetTaskState(ctx, old.ID, "queued", "working"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.RecentTasks(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != old.ID || got[1].ID != newer.ID {
+		t.Errorf("RecentTasks = %+v, want the changed task first", got)
+	}
+	if got, err := s.RecentTasks(ctx, 1); err != nil || len(got) != 1 {
+		t.Errorf("RecentTasks(1) = %d tasks, %v; want 1", len(got), err)
 	}
 }

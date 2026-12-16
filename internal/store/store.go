@@ -1,5 +1,5 @@
 // Package store keeps one gateway's state in its own SQLite database: the
-// conversation, tasks and run transcripts. It is the only package that
+// conversation, tasks, run transcripts and notes. It is the only package that
 // writes SQL, and it knows nothing of the packages that use it, so its row
 // types are plain data and its errors are ErrNotFound and ErrConflict.
 //
