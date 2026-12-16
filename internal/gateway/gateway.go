@@ -89,6 +89,7 @@ func New(cfg Config, deps Deps) (*Gateway, error) {
 	}
 	g.methods = g.methodTable()
 	deps.Dispatch.Reach(below{g})
+	deps.Dispatch.ManageRoutines(routineTools{deps.Routines})
 	return g, nil
 }
 

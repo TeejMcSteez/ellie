@@ -98,7 +98,8 @@ type Dispatcher struct {
 	catchUp     time.Duration
 	log         *slog.Logger
 	deps        Deps
-	gateways    Gateways // nil until Reach; then only read
+	gateways    Gateways         // nil until Reach; then only read
+	routines    builtin.Routines // nil until ManageRoutines; then only read
 
 	mu   sync.Mutex
 	seen string // ID of the newest main-conversation message a coordinator run has read
@@ -142,7 +143,8 @@ func New(cfg Config, deps Deps) (*Dispatcher, error) {
 	sort.Strings(d.workers)
 	for _, t := range cfg.Tools {
 		switch t.Spec().Name {
-		case builtin.NameStartTask, builtin.NameUpdateTask, builtin.NameMemoryWrite:
+		case builtin.NameStartTask, builtin.NameUpdateTask, builtin.NameMemoryWrite,
+			builtin.NameListRoutines, builtin.NameSaveRoutine, builtin.NameDeleteRoutine:
 			return nil, fmt.Errorf("dispatch: tool %s has the name of a built-in tool", t.Spec().Name)
 		}
 	}
@@ -515,7 +517,12 @@ func (d *Dispatcher) input(ctx context.Context, a Agent, taskID string, history 
 // coordinator's start_task offers the agents of the gateways below that are
 // up now as well as this gateway's.
 func (d *Dispatcher) tools(ctx context.Context, a Agent, taskID string) ([]tool.Tool, error) {
-	all := append([]tool.Tool{builtin.MemoryWrite(d)}, d.extra...)
+	all := append([]tool.Tool{
+		builtin.MemoryWrite(d),
+		builtin.ListRoutines(routineTools{d}),
+		builtin.SaveRoutine(routineTools{d}, d.workers),
+		builtin.DeleteRoutine(routineTools{d}),
+	}, d.extra...)
 	if taskID == "" {
 		agents := d.workers
 		if slices.Contains(a.Tools, builtin.NameStartTask) {
@@ -550,4 +557,45 @@ func (tt taskTools) SetSteps(ctx context.Context, taskID string, steps []builtin
 	}
 	_, err := tt.d.deps.Tasks.SetSteps(ctx, taskID, converted)
 	return err
+}
+
+// ManageRoutines gives the routine tools the gateway's routines. Call it
+// before any run starts.
+func (d *Dispatcher) ManageRoutines(r builtin.Routines) {
+	d.routines = r
+}
+
+// routineTools adapts the routines given to ManageRoutines to
+// builtin.Routines, so the tools can be built before they are given.
+type routineTools struct{ d *Dispatcher }
+
+func (rt routineTools) get() (builtin.Routines, error) {
+	if rt.d.routines == nil {
+		return nil, errors.New("this gateway has no routines")
+	}
+	return rt.d.routines, nil
+}
+
+func (rt routineTools) ListRoutines(ctx context.Context) ([]builtin.Routine, error) {
+	r, err := rt.get()
+	if err != nil {
+		return nil, err
+	}
+	return r.ListRoutines(ctx)
+}
+
+func (rt routineTools) SaveRoutine(ctx context.Context, in builtin.Routine) (builtin.Routine, error) {
+	r, err := rt.get()
+	if err != nil {
+		return builtin.Routine{}, err
+	}
+	return r.SaveRoutine(ctx, in)
+}
+
+func (rt routineTools) DeleteRoutine(ctx context.Context, id string) error {
+	r, err := rt.get()
+	if err != nil {
+		return err
+	}
+	return r.DeleteRoutine(ctx, id)
 }

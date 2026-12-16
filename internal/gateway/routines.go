@@ -7,6 +7,7 @@ import (
 	"ellie/internal/protocol"
 	"ellie/internal/routine"
 	"ellie/internal/task"
+	"ellie/internal/tool/builtin"
 )
 
 // RoutineListResult is every routine, oldest first.
@@ -64,4 +65,47 @@ func (r routineTasks) Finished(ctx context.Context, id string) (bool, error) {
 		return true, nil
 	}
 	return t.State.Final(), err
+}
+
+// routineTools lets agents manage routines through the routine tools, with
+// the same checks as the routine methods.
+type routineTools struct{ s *routine.Service }
+
+// nextFormat shows when a routine runs next, in the gateway's time zone.
+const nextFormat = "Mon Jan 2 15:04 MST"
+
+func toBuiltin(r routine.Routine) builtin.Routine {
+	out := builtin.Routine{ID: r.ID, Name: r.Name, Schedule: r.Schedule, Prompt: r.Prompt, Agent: r.Agent, Enabled: r.Enabled}
+	if r.NextAt != nil {
+		out.Next = r.NextAt.Format(nextFormat)
+	}
+	return out
+}
+
+func (rt routineTools) ListRoutines(ctx context.Context) ([]builtin.Routine, error) {
+	rs, err := rt.s.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]builtin.Routine, len(rs))
+	for i, r := range rs {
+		out[i] = toBuiltin(r)
+	}
+	return out, nil
+}
+
+func (rt routineTools) SaveRoutine(ctx context.Context, r builtin.Routine) (builtin.Routine, error) {
+	in := routine.Input{Name: r.Name, Schedule: r.Schedule, Prompt: r.Prompt, Agent: r.Agent, Enabled: r.Enabled}
+	var saved routine.Routine
+	var err error
+	if r.ID == "" {
+		saved, err = rt.s.Create(ctx, in)
+	} else {
+		saved, err = rt.s.Update(ctx, r.ID, in)
+	}
+	return toBuiltin(saved), err
+}
+
+func (rt routineTools) DeleteRoutine(ctx context.Context, id string) error {
+	return rt.s.Delete(ctx, id)
 }

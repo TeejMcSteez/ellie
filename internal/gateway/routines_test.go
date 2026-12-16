@@ -130,3 +130,63 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 	}
 	return raw
 }
+
+// TestRoutineFromChat has the coordinator set up a routine from the main
+// chat and delete it, which waits for the person's approval.
+func TestRoutineFromChat(t *testing.T) {
+	clock := routinetest.NewClock(time.Date(2026, 1, 5, 7, 45, 0, 0, time.UTC))
+	g, _, err := testGateway{
+		dbPath: filepath.Join(t.TempDir(), "ellie.db"),
+		id:     "root",
+		coordinator: []fake.Turn{
+			fake.Call("c1", "save_routine", `{"name":"Inbox sweep","schedule":"0 8 * * 1-5","prompt":"Sort my inbox.","agent":"worker"}`),
+			fake.Text("Every weekday at 8, I'll sort your inbox."),
+			fake.Call("c2", "list_routines", `{}`),
+			fake.Text("Found it."),
+			fake.Call("c3", "delete_routine", `{"id":"ROUTINE"}`),
+			fake.Text("Deleted."),
+		},
+		coordinatorTools: []string{"start_task", "list_routines", "save_routine", "delete_routine"},
+		clock:            clock,
+	}.build(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, g)
+
+	var list RoutineListResult
+	call(t, g, MethodChatSend, ChatSendParams{Text: "Sort my inbox every weekday at 8."}, nil)
+	waitUntil(t, "the routine to be saved", func() bool {
+		call(t, g, MethodRoutineList, Empty{}, &list)
+		return len(list.Routines) == 1
+	})
+	r := list.Routines[0]
+	if r.Name != "Inbox sweep" || r.Agent != "worker" || !r.Enabled || r.NextAt == nil || r.NextAt.Hour() != 8 {
+		t.Errorf("routine = %+v, want Inbox sweep on, next at 8:00", r)
+	}
+
+	call(t, g, MethodChatSend, ChatSendParams{Text: "What routines do I have?"}, nil)
+	waitUntil(t, "the coordinator to answer", func() bool {
+		var msgs ChatListResult
+		call(t, g, MethodChatList, ChatListParams{}, &msgs)
+		return msgs.Messages[len(msgs.Messages)-1].Text == "Found it."
+	})
+	// The script cannot know the routine's ID, and need not: a denied call
+	// is never run.
+	call(t, g, MethodChatSend, ChatSendParams{Text: "Delete it."}, nil)
+	var pending RunPendingResult
+	waitUntil(t, "the delete to wait for approval", func() bool {
+		call(t, g, MethodRunPending, Empty{}, &pending)
+		return len(pending.Approvals) == 1 && pending.Approvals[0].Tool == "delete_routine"
+	})
+	call(t, g, MethodRunDeny, DecisionParams{CallID: pending.Approvals[0].CallID}, nil)
+	waitUntil(t, "the coordinator to finish", func() bool {
+		var msgs ChatListResult
+		call(t, g, MethodChatList, ChatListParams{}, &msgs)
+		return msgs.Messages[len(msgs.Messages)-1].Text == "Deleted."
+	})
+	call(t, g, MethodRoutineList, Empty{}, &list)
+	if len(list.Routines) != 1 {
+		t.Errorf("after a denied delete there are %d routines, want 1", len(list.Routines))
+	}
+}

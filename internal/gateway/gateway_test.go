@@ -46,6 +46,7 @@ func newGateway(ctx context.Context, dbPath, id string, coordinator, worker []fa
 type testGateway struct {
 	dbPath, id          string
 	coordinator, worker []fake.Turn   // the scripts the two agents play
+	coordinatorTools    []string      // nil means start_task alone
 	tools               []tool.Tool   // tools the worker may use besides update_task
 	clock               routine.Clock // the routines' clock; nil means the system's
 }
@@ -60,6 +61,10 @@ func (tg testGateway) build(ctx context.Context) (*Gateway, *store.Store, error)
 	b := bus.New(0)
 	log := slog.New(slog.DiscardHandler)
 	deps := Deps{Bus: b, Chat: chat.New(st, b), Tasks: task.New(st, b), Runs: run.New(run.Config{Log: log}, b)}
+	coordinatorTools := tg.coordinatorTools
+	if coordinatorTools == nil {
+		coordinatorTools = []string{"start_task"}
+	}
 	workerTools := []string{"update_task"}
 	for _, t := range tg.tools {
 		workerTools = append(workerTools, t.Spec().Name)
@@ -67,7 +72,7 @@ func (tg testGateway) build(ctx context.Context) (*Gateway, *store.Store, error)
 	deps.Dispatch, err = dispatch.New(dispatch.Config{
 		Coordinator: "coordinator",
 		Agents: map[string]dispatch.Agent{
-			"coordinator": {Runner: agent.Loop{Provider: fake.New(tg.coordinator...)}, Tools: []string{"start_task"}},
+			"coordinator": {Runner: agent.Loop{Provider: fake.New(tg.coordinator...)}, Tools: coordinatorTools},
 			"worker":      {Runner: agent.Loop{Provider: fake.New(tg.worker...)}, Tools: workerTools},
 		},
 		Tools: tg.tools,

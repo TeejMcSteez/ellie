@@ -355,7 +355,7 @@ func (g *Gate) Wait(ctx context.Context, callID string) (approved bool, err erro
 func (g *Gate) Decide(callID string, approve bool) error
 ```
 
-When a tool has `NeedsApproval`, the loop publishes `approval.requested`, `dispatch` moves the task to `needs_input`, and the run blocks until `run.approve` or `run.deny` arrives or the run is canceled. While it waits, the run manager keeps the call in a list that `run.pending` returns; for that, `agent.Input.Approve` receives the whole tool call, not only its ID. Built-in tools so far, in `tool/builtin`: `start_task` for the coordinator, `update_task` (set the task's steps) for workers, and `memory_write` (replace the notes) for both. Each takes a small interface that `dispatch` fills, and the task tools are bound to the run's own task, so a worker cannot touch another task. Still to come: `message_task`, which sends a follow-up to a task and brings back the `blocked` state, and `http_fetch`, which needs approval.
+When a tool has `NeedsApproval`, the loop publishes `approval.requested`, `dispatch` moves the task to `needs_input`, and the run blocks until `run.approve` or `run.deny` arrives or the run is canceled. While it waits, the run manager keeps the call in a list that `run.pending` returns; for that, `agent.Input.Approve` receives the whole tool call, not only its ID. Built-in tools so far, in `tool/builtin`: `start_task` for the coordinator, `update_task` (set the task's steps) for workers, `memory_write` (replace the notes), and `list_routines`, `save_routine` and `delete_routine` (which needs approval) for whichever agents the config gives them to. Each takes a small interface that `dispatch` fills, and the task tools are bound to the run's own task, so a worker cannot touch another task. Still to come: `message_task`, which sends a follow-up to a task and brings back the `blocked` state, and `http_fetch`, which needs approval.
 
 ### Dispatch (`internal/dispatch`)
 
@@ -459,6 +459,8 @@ Routines live in each gateway's database and are managed at run time through `ro
 | Changes | Any update, including turning it on, counts the schedule from that moment | Turning on a routine never fires it for a time it was off. |
 | Clock jumps | The loop wakes at least once a minute and at once on any change | A machine that slept or had its time set catches up within a minute. |
 
+The coordinator manages routines from the main chat with `list_routines`, `save_routine` (create, or replace by ID) and `delete_routine`. They go through the same `routine.Service` as the methods, so the same checks apply and the page updates live. Deleting needs your approval, since a deleted routine cannot be brought back; pausing one is a save with `enabled` false. The starter config gives the coordinator all three.
+
 Each routine stores `since`, the moment its schedule counts from: its creation, its last update, or its last firing or skipped firing. The next time is the schedule's first time after `since`, so the scheduler keeps no state of its own and a restart needs no recovery. A firing that cannot start its task (its agent was removed from the config, say) is logged and the schedule moves on. `routinetest.Clock` is the fake clock the tests move by hand.
 
 ### Event bus (`internal/bus`)
@@ -492,7 +494,7 @@ internal/
     fake/              scripted provider for tests
     providertest/      contract suite every Provider must pass
   tool/                Tool interface, Func helper, registry, approval gate
-    builtin/           start_task, update_task, memory_write; later message_task, http_fetch
+    builtin/           start_task, update_task, memory_write, the routine tools; later message_task, http_fetch
   agent/               Runner interface and the built-in Loop
   run/                 run Manager: pool, per-session queue, cancellation
   dispatch/            who answers what: coordinator and worker runs, their history and reports
@@ -576,7 +578,7 @@ providers:
   personal: { kind: anthropic, api_key: "${PERSONAL_API_KEY}" }
   local:    { kind: ollama, base_url: http://127.0.0.1:11434 }
 agents:
-  coordinator: { provider: personal, model: "${COORDINATOR_MODEL}", tools: [start_task, memory_write] }
+  coordinator: { provider: personal, model: "${COORDINATOR_MODEL}", tools: [start_task, memory_write, list_routines, save_routine, delete_routine] }
   worker:      { provider: local, model: "${WORKER_MODEL}", tools: [update_task], max_turns: 30 }
 ```
 

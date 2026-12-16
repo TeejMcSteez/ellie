@@ -52,7 +52,7 @@ var ModuleRules = Rules{
 
 	"internal/gateway": {
 		"internal/bus", "internal/chat", "internal/dispatch", "internal/protocol", "internal/routine",
-		"internal/run", "internal/task",
+		"internal/run", "internal/task", "internal/tool/builtin",
 	},
 	"internal/gateway/remote": {"internal/bus", "internal/protocol"},
 	"internal/server":         {"internal/protocol"},
