@@ -255,19 +255,29 @@ type Runner interface {
 
 type Spec struct {
     Name, SystemPrompt string
-    Provider, Model    string // names from config; no model names in code
-    Tools              []string
-    MaxTurns           int
+    Model              string // a name from config; no model names in code
+    MaxTurns           int    // model calls per run; 0 means 25
+    MaxTokens          int
 }
 
 type Input struct {
     Spec    Spec
     History []provider.Message
-    Tools   []tool.Tool
+    Tools   []tool.Tool // resolved from the agent's config by the caller
+    Approve func(ctx context.Context, callID string) (bool, error) // nil denies every gated call
+}
+
+type Result struct {
+    Messages []provider.Message // added by this run; the caller persists them
+    Text     string             // the agent's final answer
+    Stop     provider.StopReason
+    Usage    provider.Usage
 }
 ```
 
-`Loop` calls the provider, runs any tool calls, appends results, and repeats until the model stops asking for tools, `MaxTurns` is reached, or `ctx` is canceled. It emits `run.delta`, `run.tool_call` and `run.tool_result` events through `emit` and returns the new transcript entries; the caller persists them. The loop knows nothing about storage, tasks or gateways.
+`Loop` calls the provider, runs any tool calls one at a time in order, appends results, and repeats until the model stops asking for tools, `MaxTurns` is reached, or `ctx` is canceled. It emits `run.delta`, `run.tool_call`, `approval.requested` and `run.tool_result` events through `emit`. A failed tool, an unknown tool, bad input, a denial and even a panic in a tool all become error results the model can see. When a run fails or is canceled, it still returns what it added, and every tool call in it has a result, so the transcript can be sent to a model again. The loop knows nothing about storage, tasks or gateways. Which provider a run uses is wiring: `cmd/ellie` builds one `Loop{Provider: …}` per configured agent.
+
+`agenttest.Run` is the Runner contract: answer, use a tool, a denied approval, a failing model and cancellation, each checked for events, result and a valid transcript. `Loop` passes it with the `fake` provider.
 
 ### Run management (`internal/run`)
 
@@ -290,6 +300,11 @@ type Tool interface {
 
 // Func adapts a typed function to Tool and decodes the JSON input for it.
 func Func[In any](spec Spec, fn func(ctx context.Context, in In) (Result, error)) Tool
+
+// Gate is where calls that need approval wait. run.Manager passes gate.Wait to the agent
+// and calls Decide when run.approve or run.deny arrives.
+func (g *Gate) Wait(ctx context.Context, callID string) (approved bool, err error)
+func (g *Gate) Decide(callID string, approve bool) error
 ```
 
 When a tool has `NeedsApproval`, the loop publishes `approval.requested`, moves the task to `needs_input`, and blocks on that run until `run.approve` or `run.deny` arrives or the run is canceled. Built-in tools in v1: `reply`, `start_task`, `message_task`, `update_task`, `finish_task`, `memory_read`, `memory_write` and `http_fetch` (approval required).
@@ -432,7 +447,7 @@ Rules, checked by a test in `internal/archtest` that parses every package's impo
 
 1. Arrows point down only. Domain packages (`chat`, `task`, `routine`) never import `gateway`, `server` or `run`.
 2. `provider` and `tool` import no other internal package. `agent` imports only those two. None of them import `store`, `bus`, `chat`, `task` or `gateway`, so the agent core stays usable on its own.
-3. Interfaces are declared by the package that uses them. `agent` declares the transcript interface it needs; `tool/builtin` declares the small chat and task interfaces its tools call; `cmd/ellie` passes in the concrete services.
+3. Interfaces are declared by the package that uses them. `agent` needs no storage, because its caller persists what a run returns; `tool/builtin` declares the small chat and task interfaces its tools call; `cmd/ellie` passes in the concrete services.
 4. Only `cmd/ellie` constructs and connects concrete types. No `init()` side effects, no package-level mutable state, no service locator.
 
 ## 5. Runtime model
