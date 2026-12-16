@@ -43,6 +43,15 @@ type Config struct {
 	Coordinator string              `yaml:"coordinator"` // DefaultCoordinator if empty
 	Providers   map[string]Provider `yaml:"providers"`
 	Agents      map[string]Agent    `yaml:"agents"`
+	Children    []Child             `yaml:"children"`
+}
+
+// Child is a gateway this one owns and runs in the same process. It is
+// reached only through this gateway, so its own listen address is unused.
+type Child struct {
+	ID     string  `yaml:"id"`     // its name under this gateway; must match the id in its file
+	Inline string  `yaml:"inline"` // its config file; relative to this file
+	Config *Config `yaml:"-"`      // its loaded config; set by Load
 }
 
 // Provider is one model API the gateway can call.
@@ -66,9 +75,32 @@ type Agent struct {
 // Env looks up an environment variable, as os.LookupEnv does.
 type Env func(name string) (string, bool)
 
-// Load reads the file at path with values from the process environment.
-// A relative data_dir is taken from the file's directory.
+// Load reads the file at path, and its children's files, with values from
+// the process environment. A relative data_dir or inline path is taken from
+// the directory of the file it is in. It is an error for a file to include
+// itself, directly or through its children, or for two gateways in the tree
+// to share a data_dir.
 func Load(path string) (Config, error) {
+	cfg, err := load(path, nil)
+	if err != nil {
+		return Config{}, err
+	}
+	if err := checkDataDirs(cfg); err != nil {
+		return Config{}, fmt.Errorf("config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// load reads one file and, recursively, its children. ancestors are the
+// absolute paths of the files that include this one.
+func load(path string, ancestors []string) (Config, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	if slices.Contains(ancestors, abs) {
+		return Config{}, fmt.Errorf("config %s: includes itself through %s", path, strings.Join(append(ancestors, abs), " -> "))
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
@@ -77,10 +109,46 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("config %s: %w", path, err)
 	}
+	dir := filepath.Dir(path)
 	if !filepath.IsAbs(cfg.DataDir) {
-		cfg.DataDir = filepath.Join(filepath.Dir(path), cfg.DataDir)
+		cfg.DataDir = filepath.Join(dir, cfg.DataDir)
+	}
+	ancestors = append(slices.Clip(ancestors), abs)
+	for i := range cfg.Children {
+		c := &cfg.Children[i]
+		if !filepath.IsAbs(c.Inline) {
+			c.Inline = filepath.Join(dir, c.Inline)
+		}
+		child, err := load(c.Inline, ancestors)
+		if err != nil {
+			return Config{}, err
+		}
+		if child.ID != c.ID {
+			return Config{}, fmt.Errorf("config %s: child %s: its file %s has id %q; the two must match", path, c.ID, c.Inline, child.ID)
+		}
+		c.Config = &child
 	}
 	return cfg, nil
+}
+
+// checkDataDirs returns an error if two gateways in cfg's tree share a
+// data_dir, as two children with the same ID and the default data_dir would.
+func checkDataDirs(cfg Config) error {
+	owner := map[string]string{} // data_dir to the path of the gateway using it
+	var errs []error
+	var walk func(cfg Config, path string)
+	walk = func(cfg Config, path string) {
+		if other, ok := owner[cfg.DataDir]; ok {
+			errs = append(errs, fmt.Errorf("gateways %s and %s both use data_dir %s; give one its own", other, path, cfg.DataDir))
+		} else {
+			owner[cfg.DataDir] = path
+		}
+		for _, c := range cfg.Children {
+			walk(*c.Config, path+"/"+c.ID)
+		}
+	}
+	walk(cfg, cfg.ID)
+	return errors.Join(errs...)
 }
 
 // Parse decodes a configuration, expands ${NAME} from env, fills in defaults
@@ -202,6 +270,19 @@ func (c Config) Validate() error {
 		}
 		if a.MaxTurns < 0 || a.MaxTokens < 0 {
 			add("agent %s: max_turns and max_tokens cannot be negative", name)
+		}
+	}
+	ids := map[string]bool{}
+	for i, child := range c.Children {
+		switch {
+		case child.ID == "":
+			add("children[%d]: id is required", i)
+		case ids[child.ID]:
+			add("children: two are named %q", child.ID)
+		}
+		ids[child.ID] = true
+		if child.Inline == "" {
+			add("child %s: inline is required", child.ID)
 		}
 	}
 	return errors.Join(errs...)

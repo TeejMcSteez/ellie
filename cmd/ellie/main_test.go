@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"ellie/internal/config"
+	"ellie/internal/gateway"
+	"ellie/internal/protocol"
 	"ellie/internal/provider"
 	"ellie/internal/provider/fake"
 )
@@ -98,7 +100,7 @@ func TestEndToEnd(t *testing.T) {
 		),
 		"w": fake.New(fake.Text("Lakeview Family Dental has 1:15 PM.")),
 	}
-	a, err := newApp(t.Context(), cfg, providers, false, slog.New(slog.DiscardHandler))
+	a, err := newApp(t.Context(), cfg, func(config.Config) map[string]provider.Provider { return providers }, false, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,5 +148,51 @@ func TestEndToEnd(t *testing.T) {
 			t.Fatalf("tasks printed %q, want the Dentist task done", out.String())
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestChildren checks that the command builds the tree a config describes:
+// a child from config is mounted, runs and answers through the root.
+func TestChildren(t *testing.T) {
+	agents := map[string]config.Agent{"coordinator": {Provider: "p", Model: "m"}}
+	work := config.Config{ID: "work", DataDir: t.TempDir(), Coordinator: "coordinator", Agents: agents}
+	cfg := config.Config{
+		ID:          "root",
+		Listen:      "127.0.0.1:0",
+		DataDir:     t.TempDir(),
+		Coordinator: "coordinator",
+		Agents:      agents,
+		Children:    []config.Child{{ID: "work", Config: &work}},
+	}
+	providers := func(config.Config) map[string]provider.Provider {
+		return map[string]provider.Provider{"p": fake.New()}
+	}
+	a, err := newApp(t.Context(), cfg, providers, false, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		res, err := a.root.Call(t.Context(), protocol.Request{Method: gateway.MethodInfo, Target: "work"})
+		if err == nil {
+			if !strings.Contains(string(res), `"id":"work"`) {
+				t.Errorf("gateway.info at work = %s", res)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("work never answered: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

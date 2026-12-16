@@ -35,8 +35,11 @@ type Handler func(ctx context.Context, params json.RawMessage) (any, error)
 
 // Config sets up a Gateway.
 type Config struct {
-	ID  string       // this gateway's ID, see protocol.ValidID
-	Log *slog.Logger // nil means slog.Default()
+	ID string // this gateway's ID, see protocol.ValidID
+	// Log is where the gateway logs; nil means slog.Default(). The gateway
+	// does not add its ID to the lines, since only the caller knows its
+	// path in the tree.
+	Log *slog.Logger
 }
 
 // Deps are the services a Gateway exposes.
@@ -73,7 +76,7 @@ func New(cfg Config, deps Deps) (*Gateway, error) {
 	}
 	g := &Gateway{
 		id:         cfg.ID,
-		log:        log.With("gateway", cfg.ID),
+		log:        log,
 		deps:       deps,
 		children:   map[string]*child{},
 		restartMin: restartMin,

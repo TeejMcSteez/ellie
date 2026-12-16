@@ -31,3 +31,7 @@ agents:
     tools: [update_task]
     # max_turns: 25
     # max_tokens: 4096
+
+# children:
+#   - id: work
+#     inline: work.yaml

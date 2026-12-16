@@ -124,13 +124,13 @@ func (e env) serve(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	log := slog.New(slog.NewJSONHandler(e.stderr, nil)).With("gateway", cfg.ID)
-	a, err := newApp(ctx, cfg, newProviders(cfg), *newSetup, log)
+	log := slog.New(slog.NewJSONHandler(e.stderr, nil))
+	a, err := newApp(ctx, cfg, newProviders, *newSetup, log)
 	if err != nil {
 		return err
 	}
 	url := "http://" + a.ln.Addr().String()
-	log.Info("serving", "url", url)
+	log.Info("serving", "gateway", cfg.ID, "url", url)
 	if a.setupToken != "" {
 		if _, err := fmt.Fprintf(e.stderr, "\nSetup token: %s\nSign in from this machine with:\n  ellie login -url %s %s\n\n", a.setupToken, url, a.setupToken); err != nil {
 			return errors.Join(err, a.close())

@@ -164,3 +164,104 @@ func TestReadmeExample(t *testing.T) {
 		t.Errorf("README example: %v", err)
 	}
 }
+
+// gatewayYAML returns a minimal valid config for gateway id with extra
+// appended.
+func gatewayYAML(id, extra string) string {
+	return "id: " + id + `
+providers: { local: { kind: ollama } }
+agents: { coordinator: { provider: local, model: small } }
+` + extra
+}
+
+// writeFiles writes name-to-content files into a new directory and returns it.
+func writeFiles(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestLoadChildren(t *testing.T) {
+	t.Setenv("HOME", "/home/teej")
+	dir := writeFiles(t, map[string]string{
+		"root.yaml":     gatewayYAML("root", "data_dir: data/root\nchildren: [{ id: work, inline: sub/work.yaml }]\n"),
+		"research.yaml": gatewayYAML("research", "data_dir: data/research\n"),
+	})
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	work := gatewayYAML("work", "children: [{ id: research, inline: ../research.yaml }]\n")
+	if err := os.WriteFile(filepath.Join(dir, "sub", "work.yaml"), []byte(work), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(filepath.Join(dir, "root.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := cfg.Children[0].Config
+	if w == nil || w.ID != "work" || w.DataDir != "/home/teej/.ellie/work" {
+		t.Fatalf("work = %+v", w)
+	}
+	r := w.Children[0].Config
+	if r == nil || r.ID != "research" || r.DataDir != filepath.Join(dir, "data", "research") {
+		t.Fatalf("research = %+v, want its data_dir taken from its own file's folder", r)
+	}
+}
+
+func TestLoadChildrenErrors(t *testing.T) {
+	t.Setenv("HOME", "/home/teej")
+	tests := []struct {
+		name  string
+		files map[string]string // loaded from a.yaml
+		want  string
+	}{
+		{
+			name: "includes itself",
+			files: map[string]string{
+				"a.yaml": gatewayYAML("a", "children: [{ id: b, inline: b.yaml }]\n"),
+				"b.yaml": gatewayYAML("b", "children: [{ id: a, inline: ./a.yaml }]\n"),
+			},
+			want: "includes itself",
+		},
+		{
+			name:  "IDs differ",
+			files: map[string]string{"a.yaml": gatewayYAML("a", "children: [{ id: work, inline: b.yaml }]\n"), "b.yaml": gatewayYAML("b", "")},
+			want:  `has id "b"`,
+		},
+		{
+			name: "shared data_dir",
+			files: map[string]string{
+				"a.yaml":        gatewayYAML("a", "children: [{ id: work, inline: work.yaml }, { id: home, inline: home.yaml }]\n"),
+				"work.yaml":     gatewayYAML("work", "children: [{ id: research, inline: research.yaml }]\n"),
+				"home.yaml":     gatewayYAML("home", "children: [{ id: research, inline: research.yaml }]\n"),
+				"research.yaml": gatewayYAML("research", ""),
+			},
+			want: "a/work/research and a/home/research both use data_dir /home/teej/.ellie/research",
+		},
+		{
+			name:  "missing file",
+			files: map[string]string{"a.yaml": gatewayYAML("a", "children: [{ id: work, inline: nope.yaml }]\n")},
+			want:  "nope.yaml",
+		},
+		{
+			name:  "children checked",
+			files: map[string]string{"a.yaml": gatewayYAML("a", "children: [{ id: work, inline: b.yaml }, { id: work }, { inline: c.yaml }]\n")},
+			want:  `two are named "work"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := writeFiles(t, tt.files)
+			_, err := Load(filepath.Join(dir, "a.yaml"))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("Load error = %v, want it to mention %q", err, tt.want)
+			}
+		})
+	}
+}

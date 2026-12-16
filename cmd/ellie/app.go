@@ -27,16 +27,20 @@ import (
 	"ellie/web"
 )
 
-// app is one gateway with everything it needs, listening but not yet running.
+// app is the root gateway, with its children, ready to serve: listening
+// but not yet running.
 type app struct {
-	store   *store.Store
-	gateway *gateway.Gateway
-	server  *server.Server
-	ln      net.Listener
+	root   *node
+	server *server.Server
+	ln     net.Listener
 	// setupToken is the token printed for signing in, or "" when the
 	// gateway already has tokens and no new one was asked for.
 	setupToken string
 }
+
+// providersFunc makes the model providers that one gateway's config names.
+// Tests supply fakes.
+type providersFunc func(config.Config) map[string]provider.Provider
 
 // newProviders makes one provider for each entry in cfg.Providers.
 func newProviders(cfg config.Config) map[string]provider.Provider {
@@ -54,10 +58,52 @@ func newProviders(cfg config.Config) map[string]provider.Provider {
 	return out
 }
 
-// newApp opens the gateway's store, connects its services and starts
-// listening on cfg.Listen. It makes a setup token if the gateway has no
-// tokens yet or newSetup is set. The caller must call run or close.
-func newApp(ctx context.Context, cfg config.Config, providers map[string]provider.Provider, newSetup bool, log *slog.Logger) (*app, error) {
+// newApp builds the gateway tree cfg describes and starts listening on
+// cfg.Listen. It makes a setup token if the root has no tokens yet or
+// newSetup is set. The caller must call run or close.
+func newApp(ctx context.Context, cfg config.Config, providers providersFunc, newSetup bool, log *slog.Logger) (*app, error) {
+	root, err := newNode(ctx, cfg, cfg.ID, providers, log)
+	if err != nil {
+		return nil, err
+	}
+	a := &app{root: root}
+	if err := a.listen(ctx, cfg, newSetup, log.With("gateway", cfg.ID)); err != nil {
+		return nil, errors.Join(err, root.store.Close())
+	}
+	return a, nil
+}
+
+func (a *app) listen(ctx context.Context, cfg config.Config, newSetup bool, log *slog.Logger) error {
+	n, err := a.root.store.TokenCount(ctx)
+	if err != nil {
+		return err
+	}
+	if n == 0 || newSetup {
+		a.setupToken = server.NewToken()
+	}
+	a.server, err = server.New(
+		server.Config{GatewayID: cfg.ID, SetupToken: a.setupToken, Log: log},
+		server.Deps{Gateway: a.root.Gateway, Tokens: a.root.store, Assets: web.Assets()},
+	)
+	if err != nil {
+		return err
+	}
+	if a.ln, err = net.Listen("tcp", cfg.Listen); err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	return nil
+}
+
+// node is one gateway in this process and the store it owns. It is a
+// gateway.Child, so a parent can run it.
+type node struct {
+	*gateway.Gateway
+	store *store.Store
+}
+
+// newNode opens cfg's store, connects its services and mounts its children.
+// path is the gateway's place in the tree, for its log lines.
+func newNode(ctx context.Context, cfg config.Config, path string, providers providersFunc, log *slog.Logger) (*node, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -65,14 +111,38 @@ func newApp(ctx context.Context, cfg config.Config, providers map[string]provide
 	if err != nil {
 		return nil, err
 	}
-	a := &app{store: st}
-	if err := a.build(ctx, cfg, providers, newSetup, log); err != nil {
+	g, err := newGateway(cfg, st, providers(cfg), log.With("gateway", path))
+	if err == nil {
+		err = mountChildren(g, cfg, path, providers, log)
+	}
+	if err != nil {
 		return nil, errors.Join(err, st.Close())
 	}
-	return a, nil
+	return &node{Gateway: g, store: st}, nil
 }
 
-func (a *app) build(ctx context.Context, cfg config.Config, providers map[string]provider.Provider, newSetup bool, log *slog.Logger) error {
+// mountChildren mounts cfg's children on g. The parent builds each one when
+// it starts, and again to replace one that failed.
+func mountChildren(g *gateway.Gateway, cfg config.Config, path string, providers providersFunc, log *slog.Logger) error {
+	for _, c := range cfg.Children {
+		childCfg, childPath := *c.Config, path+"/"+c.ID
+		err := g.Mount(c.ID, func() (gateway.Child, error) {
+			return newNode(context.Background(), childCfg, childPath, providers, log)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Run runs the gateway until ctx ends, then closes its store.
+func (n *node) Run(ctx context.Context) error {
+	return errors.Join(n.Gateway.Run(ctx), n.store.Close())
+}
+
+// newGateway connects one gateway's services over st.
+func newGateway(cfg config.Config, st *store.Store, providers map[string]provider.Provider, log *slog.Logger) (*gateway.Gateway, error) {
 	agents := make(map[string]dispatch.Agent, len(cfg.Agents))
 	for name, ac := range cfg.Agents {
 		prompt := ac.Prompt
@@ -92,44 +162,23 @@ func (a *app) build(ctx context.Context, cfg config.Config, providers map[string
 	b := bus.New(0)
 	deps := gateway.Deps{
 		Bus:   b,
-		Chat:  chat.New(a.store, b),
-		Tasks: task.New(a.store, b),
+		Chat:  chat.New(st, b),
+		Tasks: task.New(st, b),
 		Runs:  run.New(run.Config{Log: log}, b),
 	}
 	var err error
 	deps.Dispatch, err = dispatch.New(
 		dispatch.Config{Coordinator: cfg.Coordinator, Agents: agents, Log: log},
-		dispatch.Deps{Bus: b, Chat: deps.Chat, Tasks: deps.Tasks, Runs: deps.Runs, Memory: a.store},
+		dispatch.Deps{Bus: b, Chat: deps.Chat, Tasks: deps.Tasks, Runs: deps.Runs, Memory: st},
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if a.gateway, err = gateway.New(gateway.Config{ID: cfg.ID, Log: log}, deps); err != nil {
-		return err
-	}
-
-	n, err := a.store.TokenCount(ctx)
-	if err != nil {
-		return err
-	}
-	if n == 0 || newSetup {
-		a.setupToken = server.NewToken()
-	}
-	a.server, err = server.New(
-		server.Config{GatewayID: cfg.ID, SetupToken: a.setupToken, Log: log},
-		server.Deps{Gateway: a.gateway, Tokens: a.store, Assets: web.Assets()},
-	)
-	if err != nil {
-		return err
-	}
-	if a.ln, err = net.Listen("tcp", cfg.Listen); err != nil {
-		return fmt.Errorf("listen: %w", err)
-	}
-	return nil
+	return gateway.New(gateway.Config{ID: cfg.ID, Log: log}, deps)
 }
 
-// run serves until ctx ends or the gateway or server fails, then stops both
-// and closes the store.
+// run serves until ctx ends or the gateway tree or server fails, then stops
+// both. Each gateway closes its own store.
 func (a *app) run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -137,17 +186,17 @@ func (a *app) run(ctx context.Context) error {
 	var gwErr, srvErr error
 	wg.Go(func() {
 		defer cancel()
-		gwErr = a.gateway.Run(ctx)
+		gwErr = a.root.Run(ctx)
 	})
 	wg.Go(func() {
 		defer cancel()
 		srvErr = a.server.Serve(ctx, a.ln)
 	})
 	wg.Wait()
-	return errors.Join(gwErr, srvErr, a.store.Close())
+	return errors.Join(gwErr, srvErr)
 }
 
 // close releases what newApp opened, for an app that will not run.
 func (a *app) close() error {
-	return errors.Join(a.ln.Close(), a.store.Close())
+	return errors.Join(a.ln.Close(), a.root.store.Close())
 }
