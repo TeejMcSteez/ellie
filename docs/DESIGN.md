@@ -272,7 +272,7 @@ type Input struct {
     Spec    Spec
     History []provider.Message
     Tools   []tool.Tool // resolved from the agent's config by the caller
-    Approve func(ctx context.Context, callID string) (bool, error) // nil denies every gated call
+    Approve func(ctx context.Context, call provider.ToolCall) (bool, error) // nil denies every gated call
 }
 
 type Result struct {
