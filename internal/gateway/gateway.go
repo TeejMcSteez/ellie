@@ -2,9 +2,10 @@
 // methods to call and a stream of events to watch. The web UI, the CLI and,
 // later, parent gateways all use these two and nothing else.
 //
-// Child gateways arrive in stage 8; until then every request must target
-// this gateway, with an empty path. gateway imports the services it exposes
-// and never the transport that carries its frames.
+// A gateway can own child gateways (Mount). A request's target path names
+// the gateway that serves it, relative to this one; events from children are
+// forwarded up with their source path. gateway imports the services it
+// exposes and never the transport that carries its frames.
 package gateway
 
 import (
@@ -16,6 +17,8 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"sync"
+	"time"
 
 	"ellie/internal/bus"
 	"ellie/internal/chat"
@@ -51,6 +54,12 @@ type Gateway struct {
 	log     *slog.Logger
 	deps    Deps
 	methods map[string]Handler // filled by New, then only read
+
+	children map[string]*child // filled by Mount before Run, then only read
+
+	// How long to wait before replacing a failed child; see restartMin.
+	// Tests shorten them.
+	restartMin, restartMax time.Duration
 }
 
 // New returns a Gateway with every method registered.
@@ -62,7 +71,14 @@ func New(cfg Config, deps Deps) (*Gateway, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	g := &Gateway{id: cfg.ID, log: log.With("gateway", cfg.ID), deps: deps}
+	g := &Gateway{
+		id:         cfg.ID,
+		log:        log.With("gateway", cfg.ID),
+		deps:       deps,
+		children:   map[string]*child{},
+		restartMin: restartMin,
+		restartMax: restartMax,
+	}
 	g.methods = g.methodTable()
 	return g, nil
 }
@@ -71,10 +87,17 @@ func New(cfg Config, deps Deps) (*Gateway, error) {
 func (g *Gateway) ID() string { return g.id }
 
 // Run recovers the tasks a previous process left behind, then runs agents
-// until ctx ends. It returns once every run has stopped.
+// and the mounted children until ctx ends. It returns once every run and
+// every child has stopped. A child that fails is replaced; it never stops
+// this gateway.
 func (g *Gateway) Run(ctx context.Context) error {
 	if err := g.deps.Dispatch.Recover(ctx); err != nil {
 		return fmt.Errorf("gateway %s: recover tasks: %w", g.id, err)
+	}
+	var children sync.WaitGroup
+	defer children.Wait()
+	for _, c := range g.children {
+		children.Go(func() { g.supervise(ctx, c) })
 	}
 	return g.deps.Runs.Run(ctx)
 }
@@ -86,7 +109,7 @@ func (g *Gateway) Call(ctx context.Context, req protocol.Request) (json.RawMessa
 		return nil, protocol.Errorf(protocol.CodeBadRequest, "%v", err)
 	}
 	if req.Target != "" {
-		return nil, protocol.Errorf(protocol.CodeNotFound, "gateway %s has no child gateway at %q", g.id, req.Target)
+		return g.callChild(ctx, req)
 	}
 	h, ok := g.methods[req.Method]
 	if !ok {
@@ -108,8 +131,9 @@ func (g *Gateway) Call(ctx context.Context, req protocol.Request) (json.RawMessa
 	return data, nil
 }
 
-// Events streams this gateway's events until ctx ends, then closes the
-// channel. A caller that falls behind loses events and sees a gap in Seq;
+// Events streams the events of this gateway and its descendants until ctx
+// ends, then closes the channel. A descendant's events carry its path in
+// Source. A caller that falls behind loses events and sees a gap in Seq;
 // everything that matters can be reread with a method.
 func (g *Gateway) Events(ctx context.Context) (<-chan protocol.Event, error) {
 	return g.deps.Bus.Subscribe(ctx, nil).Events(), nil

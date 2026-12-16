@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -24,11 +25,21 @@ import (
 // play the given scripts. The gateway is not running.
 func newTest(t *testing.T, coordinator, worker []fake.Turn) (*Gateway, *store.Store) {
 	t.Helper()
-	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "ellie.db"))
+	g, st, err := newGateway(t.Context(), filepath.Join(t.TempDir(), "ellie.db"), "root", coordinator, worker)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() }) // a test may have closed it already
+	return g, st
+}
+
+// newGateway is newTest for a gateway with any ID and its store at dbPath.
+// The caller closes the store.
+func newGateway(ctx context.Context, dbPath, id string, coordinator, worker []fake.Turn) (*Gateway, *store.Store, error) {
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return nil, nil, err
+	}
 	b := bus.New(0)
 	log := slog.New(slog.DiscardHandler)
 	deps := Deps{Bus: b, Chat: chat.New(st, b), Tasks: task.New(st, b), Runs: run.New(run.Config{Log: log}, b)}
@@ -40,14 +51,13 @@ func newTest(t *testing.T, coordinator, worker []fake.Turn) (*Gateway, *store.St
 		},
 		Log: log,
 	}, dispatch.Deps{Bus: b, Chat: deps.Chat, Tasks: deps.Tasks, Runs: deps.Runs, Memory: st})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		var g *Gateway
+		if g, err = New(Config{ID: id, Log: log}, deps); err == nil {
+			return g, st, nil
+		}
 	}
-	g, err := New(Config{ID: "root", Log: log}, deps)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return g, st
+	return nil, nil, errors.Join(err, st.Close())
 }
 
 // start runs g until the test ends.

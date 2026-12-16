@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"slices"
 
 	"ellie/internal/chat"
 	"ellie/internal/protocol"
@@ -33,8 +35,9 @@ type Empty struct{}
 
 // InfoResult describes a gateway.
 type InfoResult struct {
-	ID      string   `json:"id"`
-	Methods []string `json:"methods"`
+	ID       string        `json:"id"`
+	Methods  []string      `json:"methods"`
+	Children []ChildStatus `json:"children"` // sorted by ID
 }
 
 // ChatSendParams is a message from the person to the main conversation.
@@ -116,7 +119,11 @@ func (g *Gateway) methodTable() map[string]Handler {
 }
 
 func (g *Gateway) info(context.Context, Empty) (InfoResult, error) {
-	return InfoResult{ID: g.id, Methods: g.Methods()}, nil
+	children := make([]ChildStatus, 0, len(g.children))
+	for _, id := range slices.Sorted(maps.Keys(g.children)) {
+		children = append(children, g.children[id].status())
+	}
+	return InfoResult{ID: g.id, Methods: g.Methods(), Children: children}, nil
 }
 
 func (g *Gateway) chatSend(ctx context.Context, p ChatSendParams) (chat.Message, error) {
