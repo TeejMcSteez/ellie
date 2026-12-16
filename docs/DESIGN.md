@@ -175,7 +175,8 @@ The first frame on a connection is `connect` (protocol version, token, role); th
 ```go
 // Peer is a gateway as its parent sees it. *Gateway and remote.Client both implement it.
 type Peer interface {
-    Call(ctx context.Context, req protocol.Request) (protocol.Response, error)
+    // Call returns the method's JSON result. A failure that should reach the caller is a *protocol.Error.
+    Call(ctx context.Context, req protocol.Request) (json.RawMessage, error)
     // Events streams events from the peer and its descendants until ctx ends, then closes the channel.
     Events(ctx context.Context) (<-chan protocol.Event, error)
 }
@@ -186,7 +187,7 @@ type Handler func(ctx context.Context, params json.RawMessage) (any, error)
 func New(cfg Config, deps Deps) (*Gateway, error)
 func (g *Gateway) Mount(id string, child Peer, restart RestartPolicy) error // before Run
 func (g *Gateway) Run(ctx context.Context) error                            // owns every goroutine; returns when ctx ends
-func (g *Gateway) Call(ctx context.Context, req protocol.Request) (protocol.Response, error)
+func (g *Gateway) Call(ctx context.Context, req protocol.Request) (json.RawMessage, error)
 func (g *Gateway) Events(ctx context.Context) (<-chan protocol.Event, error)
 ```
 
@@ -346,8 +347,11 @@ A routine firing creates an ordinary task, so its run, thread, events and failur
 ### Event bus (`internal/bus`)
 
 ```go
-func (b *Bus) Publish(e protocol.Event)                                     // never blocks
-func (b *Bus) Subscribe(ctx context.Context, f Filter) <-chan protocol.Event // bounded buffer, closed when ctx ends
+func (b *Bus) Publish(topic string, data any) error // this gateway's own event; the bus assigns Seq; never blocks
+func (b *Bus) Forward(e protocol.Event)              // a child's event, already prefixed; keeps the child's Seq
+func (b *Bus) Subscribe(ctx context.Context, match func(protocol.Event) bool) *Subscription
+func (s *Subscription) Events() <-chan protocol.Event // bounded buffer, closed when ctx ends
+func (s *Subscription) Dropped() uint64               // events lost because the subscriber fell behind
 ```
 
 ### Memory
@@ -412,7 +416,7 @@ flowchart TB
   bus --> protocol
 ```
 
-Rules, checked in CI by `depguard` in golangci-lint plus a small test that runs `go list -deps`:
+Rules, checked by a test in `internal/archtest` that parses every package's imports and compares them with an allow list, so `go test` fails on a wrong arrow:
 
 1. Arrows point down only. Domain packages (`chat`, `task`, `routine`) never import `gateway`, `server` or `run`.
 2. `provider` and `tool` import no other internal package. `agent` imports only those two. None of them import `store`, `bus`, `chat`, `task` or `gateway`, so the agent core stays usable on its own.
