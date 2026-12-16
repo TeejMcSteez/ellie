@@ -1,10 +1,11 @@
 // The app's frame: sign-in, then the task list beside the page the URL names.
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Connection, checkSignedIn } from "./client.js";
-import { ConnectionContext, useRoute, useStatus } from "./hooks.js";
+import { ConnectionContext, scope, useConnection, useRoute, useStatus } from "./hooks.js";
 import { Approvals } from "./Approvals.jsx";
 import { MainChat } from "./Chat.jsx";
+import { GatewayPicker } from "./GatewayPicker.jsx";
 import { SignIn } from "./SignIn.jsx";
 import { TaskList } from "./TaskList.jsx";
 import { TaskView } from "./TaskView.jsx";
@@ -38,22 +39,34 @@ function SignedIn() {
   );
 }
 
+// Layout shows one gateway of the tree at a time; the picker chooses which.
+// Task IDs belong to one gateway, so picking another goes to its main chat.
 function Layout() {
   const route = useRoute();
+  const conn = useConnection();
+  const [path, setPath] = useState("");
+  const scoped = useMemo(() => scope(conn, path), [conn, path]);
+  const pick = (p) => {
+    setPath(p);
+    location.hash = "#/";
+  };
   return (
     <div className="layout">
       <header>
         <a href="#/" className="brand">Ellie</a>
+        <GatewayPicker path={path} onPick={pick} />
         <StatusDot />
       </header>
-      <nav>
-        <a href="#/" className={route.page === "chat" ? "current" : ""}>Main chat</a>
-        <TaskList currentID={route.page === "task" ? route.id : null} />
-      </nav>
-      <main>
-        <Approvals />
-        {route.page === "task" ? <TaskView key={route.id} id={route.id} /> : <MainChat />}
-      </main>
+      <ConnectionContext value={scoped}>
+        <nav key={path}>
+          <a href="#/" className={route.page === "chat" ? "current" : ""}>Main chat</a>
+          <TaskList currentID={route.page === "task" ? route.id : null} />
+        </nav>
+        <main key={path}>
+          <Approvals />
+          {route.page === "task" ? <TaskView key={route.id} id={route.id} /> : <MainChat />}
+        </main>
+      </ConnectionContext>
     </div>
   );
 }

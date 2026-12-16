@@ -26,6 +26,7 @@ const stub = http.createServer((req, res) => {
       for (const p of parts) { chunk({ content: p }, false); await sleep(150); }
       chunk({}, true); res.end();
     };
+    if (r.model === "work-model") return text("Hello ", "from work.");
     if (names.includes("start_task")) {
       if (last.role === "tool") return text("I've asked for ", "Saturday dentists.");
       if (lastUser?.content.includes("dentist")) return call("start_task", { title: "Dentist", brief: "Find a Saturday dentist.", agent: "worker" });
@@ -47,6 +48,14 @@ providers:
 agents:
   coordinator: { provider: local, model: test-model, tools: [start_task] }
   worker: { provider: local, model: test-model, tools: [update_task] }
+children: [{ id: work, inline: work.yaml }]
+`);
+fs.writeFileSync(`${work}/work.yaml`, `id: work
+data_dir: data-work
+providers:
+  local: { kind: ollama, base_url: "${stubURL}" }
+agents:
+  coordinator: { provider: local, model: work-model }
 `);
 let serve = spawn(bin, ["serve", "-config", `${work}/ellie.yaml`], { stdio: ["ignore", "inherit", "pipe"] });
 let stderr = "";
@@ -120,6 +129,20 @@ try {
 
   w.location.hash = "#/";
   await until(() => $(".composer"), "back to the main chat");
+
+  const pick = (path) => {
+    Object.getOwnPropertyDescriptor(w.HTMLSelectElement.prototype, "value").set.call($(".picker select"), path);
+    $(".picker select").dispatchEvent(new w.Event("change", { bubbles: true }));
+  };
+  await until(() => $(".picker select")?.options.length === 2, "the gateway picker lists root and work");
+  pick("work");
+  await until(() => $(".messages .empty") && $(".tasks .empty"), "picking work shows its own empty chat and tasks");
+  type($(".composer textarea"), "hello work");
+  $(".composer").requestSubmit();
+  await until(() => [...doc.querySelectorAll(".message.agent:not(.writing) .text")].some((e) => e.textContent === "Hello from work."), "work answers in its own chat");
+  pick("");
+  await until(() => doc.querySelectorAll(".message").length >= 4 && $(".tasks .badge.done"), "picking root shows root's chat and tasks again");
+  check(![...doc.querySelectorAll(".message .text")].some((e) => e.textContent.includes("work")), "work's messages stay out of root's chat");
   serve.kill("SIGINT");
   await until(() => $(".status.offline"), "stopping the gateway shows Offline");
   if (serve.exitCode === null) await new Promise((r) => serve.on("exit", r));

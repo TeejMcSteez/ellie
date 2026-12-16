@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"ellie/internal/config"
-	"ellie/internal/gateway"
 	"ellie/internal/protocol"
 	"ellie/internal/provider"
 	"ellie/internal/provider/fake"
@@ -151,8 +150,8 @@ func TestEndToEnd(t *testing.T) {
 	}
 }
 
-// TestChildren checks that the command builds the tree a config describes:
-// a child from config is mounted, runs and answers through the root.
+// TestChildren checks that the command builds the tree a config describes,
+// and that chat and tasks reach a child with -gateway.
 func TestChildren(t *testing.T) {
 	agents := map[string]config.Agent{"coordinator": {Provider: "p", Model: "m"}}
 	work := config.Config{ID: "work", DataDir: t.TempDir(), Coordinator: "coordinator", Agents: agents}
@@ -164,8 +163,8 @@ func TestChildren(t *testing.T) {
 		Agents:      agents,
 		Children:    []config.Child{{ID: "work", Config: &work}},
 	}
-	providers := func(config.Config) map[string]provider.Provider {
-		return map[string]provider.Provider{"p": fake.New()}
+	providers := func(c config.Config) map[string]provider.Provider {
+		return map[string]provider.Provider{"p": fake.New(fake.Text("Hello from " + c.ID + "."))}
 	}
 	a, err := newApp(t.Context(), cfg, providers, false, slog.New(slog.DiscardHandler))
 	if err != nil {
@@ -181,18 +180,35 @@ func TestChildren(t *testing.T) {
 		}
 	})
 
+	e, out := testEnv(t)
+	if err := e.run(t.Context(), []string{"login", "-url", "http://" + a.ln.Addr().String(), a.setupToken}); err != nil {
+		t.Fatal(err)
+	}
+	// The child starts alongside the root, so the first tries may find it
+	// still down.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		res, err := a.root.Call(t.Context(), protocol.Request{Method: gateway.MethodInfo, Target: "work"})
+		out.Reset()
+		err := e.run(t.Context(), []string{"tasks", "-gateway", "work"})
 		if err == nil {
-			if !strings.Contains(string(res), `"id":"work"`) {
-				t.Errorf("gateway.info at work = %s", res)
-			}
-			return
+			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("work never answered: %v", err)
+		if protocol.CodeOf(err) != protocol.CodeUnavailable || time.Now().After(deadline) {
+			t.Fatalf("tasks -gateway work: %v", err)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+
+	out.Reset()
+	if err := e.run(t.Context(), []string{"chat", "-gateway", "work", "-timeout", "10s", "Hi"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != "Hello from work.\n" {
+		t.Errorf("chat -gateway work printed %q, want the child's reply", got)
+	}
+	for _, target := range []string{"home", "Work!"} {
+		if err := e.run(t.Context(), []string{"tasks", "-gateway", target}); err == nil {
+			t.Errorf("tasks -gateway %s succeeded, want an error", target)
+		}
 	}
 }

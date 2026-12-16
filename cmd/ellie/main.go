@@ -34,8 +34,8 @@ const usage = `usage: ellie <command> [flags]
 commands:
   serve     run a gateway (flags: -config, -setup)
   login     sign this command line in to a gateway with its setup token
-  chat      send a message to the main conversation and print the reply
-  tasks     list recent tasks
+  chat      send a message to the main conversation and print the reply (flag: -gateway)
+  tasks     list recent tasks (flag: -gateway)
   version   print the version and exit
 
 Run "ellie <command> -h" for a command's flags`
@@ -161,9 +161,19 @@ func (e env) login(ctx context.Context, args []string) error {
 	return err
 }
 
-func (e env) client() (client, error) {
+// gatewayFlag adds -gateway to fs.
+func gatewayFlag(fs *flag.FlagSet) *string {
+	return fs.String("gateway", "", "the path of a child gateway to talk to, such as work/research; empty for the one signed in to")
+}
+
+// client returns a client for the signed-in gateway's descendant at target.
+func (e env) client(target string) (client, error) {
+	path := protocol.Path(target)
+	if err := path.Validate(); err != nil {
+		return client{}, fmt.Errorf("-gateway: %w", err)
+	}
 	creds, err := loadCredentials(e.credsPath, e.getenv)
-	return client{creds: creds, http: e.http}, err
+	return client{creds: creds, http: e.http, target: path}, err
 }
 
 // chat sends one message to the main conversation and prints the first
@@ -171,6 +181,7 @@ func (e env) client() (client, error) {
 func (e env) chat(ctx context.Context, args []string) error {
 	fs := e.flags("chat")
 	timeout := fs.Duration("timeout", 5*time.Minute, "how long to wait for the answer")
+	target := gatewayFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -178,7 +189,7 @@ func (e env) chat(ctx context.Context, args []string) error {
 	if strings.TrimSpace(text) == "" {
 		return fmt.Errorf("chat takes the message to send\n\n%w", errUsage)
 	}
-	c, err := e.client()
+	c, err := e.client(*target)
 	if err != nil {
 		return err
 	}
@@ -192,10 +203,11 @@ func (e env) chat(ctx context.Context, args []string) error {
 
 	// The answer can arrive before chat.send's own response, so main
 	// conversation messages are kept from the moment the message is sent.
+	// Events from other gateways in the tree are skipped.
 	var seen []chat.Message
 	keep := func(ev protocol.Event) {
 		var m chat.Message
-		if ev.Topic == chat.TopicMessageCreated && json.Unmarshal(ev.Data, &m) == nil && m.ThreadID == "" {
+		if ev.Source == c.target && ev.Topic == chat.TopicMessageCreated && json.Unmarshal(ev.Data, &m) == nil && m.ThreadID == "" {
 			seen = append(seen, m)
 		}
 	}
@@ -244,10 +256,11 @@ func (e env) printMessage(m chat.Message) error {
 func (e env) tasks(ctx context.Context, args []string) error {
 	fs := e.flags("tasks")
 	limit := fs.Int("limit", 20, "how many tasks to list")
+	target := gatewayFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	c, err := e.client()
+	c, err := e.client(*target)
 	if err != nil {
 		return err
 	}

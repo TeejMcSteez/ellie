@@ -65,8 +65,9 @@ func saveCredentials(path string, c credentials) error {
 
 // client calls one gateway.
 type client struct {
-	creds credentials
-	http  *http.Client
+	creds  credentials
+	http   *http.Client
+	target protocol.Path // the gateway to talk to, relative to the one signed in to
 }
 
 // exchangeSetup trades a setup token for a long-lived token.
@@ -85,7 +86,7 @@ func (c client) call(ctx context.Context, method string, params, out any) error 
 		return err
 	}
 	var res server.RPCResult
-	if err := postJSON(ctx, c.http, c.creds.URL+"/rpc", c.creds.Token, server.RPCRequest{Method: method, Params: raw}, &res); err != nil {
+	if err := postJSON(ctx, c.http, c.creds.URL+"/rpc", c.creds.Token, server.RPCRequest{Method: method, Target: c.target, Params: raw}, &res); err != nil {
 		return err
 	}
 	return json.Unmarshal(res.Result, out)
@@ -129,8 +130,9 @@ func postJSON(ctx context.Context, hc *http.Client, url, token string, body, out
 
 // session is an open WebSocket connection that has completed connect.
 type session struct {
-	conn *websocket.Conn
-	next int
+	conn   *websocket.Conn
+	next   int
+	target protocol.Path // where requests after connect go
 }
 
 // dial opens a connection and sends connect.
@@ -153,6 +155,7 @@ func (c client) dial(ctx context.Context) (*session, error) {
 		_ = conn.CloseNow()
 		return nil, err
 	}
+	s.target = c.target
 	return s, nil
 }
 
@@ -164,7 +167,7 @@ func (s *session) send(ctx context.Context, method string, params any) (string, 
 	}
 	s.next++
 	id := fmt.Sprint(s.next)
-	data, err := json.Marshal(protocol.NewRequestFrame(id, protocol.Request{Method: method, Params: raw}))
+	data, err := json.Marshal(protocol.NewRequestFrame(id, protocol.Request{Method: method, Target: s.target, Params: raw}))
 	if err != nil {
 		return "", err
 	}

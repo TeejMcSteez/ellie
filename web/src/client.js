@@ -30,17 +30,20 @@ export class Connection {
     return this.#status;
   }
 
-  // call sends a method call and resolves with its result. It rejects with the
-  // gateway's error, or with an Error if the connection is not open.
-  call(method, params = {}) {
+  // call sends a method call and resolves with its result. target is the path
+  // of the gateway that should answer, such as "work/research"; "" is the one
+  // connected to. It rejects with the gateway's error, or with an Error if the
+  // connection is not open.
+  call(method, params = {}, target = "") {
     if (this.#status !== "open") {
       return Promise.reject(new Error("not connected to the gateway"));
     }
-    return this.#send(method, params);
+    return this.#send(method, params, target);
   }
 
   // onEvent registers fn(event) for every event and returns a function that
-  // removes it. An event is {source, topic, seq, data}.
+  // removes it. An event is {source, topic, seq, data}; source is the path of
+  // the gateway it came from, missing for the one connected to.
   onEvent(fn) {
     this.#eventListeners.add(fn);
     return () => this.#eventListeners.delete(fn);
@@ -78,11 +81,11 @@ export class Connection {
     this.#setStatus("open");
   }
 
-  #send(method, params) {
+  #send(method, params, target = "") {
     const id = String(this.#nextID++);
     return new Promise((resolve, reject) => {
       this.#calls.set(id, { resolve, reject });
-      this.#ws.send(JSON.stringify({ type: "req", id, method, params }));
+      this.#ws.send(JSON.stringify({ type: "req", id, method, ...(target && { target }), params }));
     });
   }
 

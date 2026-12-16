@@ -91,6 +91,16 @@ nav .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .layout > nav { border-right: none; border-bottom: 1px solid var(--line); max-height: 30vh; }
 }
 
+.picker { font-size: 0.85rem; color: var(--muted); }
+.picker select {
+  font: inherit;
+  margin-left: 0.3rem;
+  padding: 0.15rem 0.3rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+}
 .status { font-size: 0.85rem; color: var(--muted); }
 .status::before { content: "●"; margin-right: 0.35rem; }
 .status.open::before { color: var(--accent); }

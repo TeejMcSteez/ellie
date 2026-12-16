@@ -2,11 +2,27 @@
 
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 
-// ConnectionContext holds the app's one Connection.
+// ConnectionContext holds the app's one Connection, or a view of it that
+// scope made for one gateway in the tree.
 export const ConnectionContext = createContext(null);
 
 export function useConnection() {
   return useContext(ConnectionContext);
+}
+
+// scope returns a view of conn for the gateway at path ("" for the one
+// connected to): its calls go to that gateway, and its onEvent sees only
+// that gateway's events. The views below it need not know which gateway
+// they show.
+export function scope(conn, path) {
+  return {
+    get status() {
+      return conn.status;
+    },
+    onStatus: (fn) => conn.onStatus(fn),
+    call: (method, params) => conn.call(method, params, path),
+    onEvent: (fn) => conn.onEvent((e) => (e.source ?? "") === path && fn(e)),
+  };
 }
 
 // useStatus returns the connection's status and re-renders when it changes.
@@ -17,20 +33,14 @@ export function useStatus() {
   return status;
 }
 
-// useEvents calls handler(topic, data) for every event this gateway itself
-// publishes; events from gateways it owns are left out. The newest handler is
-// used, so it may read the component's current state.
+// useEvents calls handler(topic, data) for every event the connection
+// passes on. The newest handler is used, so it may read the component's
+// current state.
 export function useEvents(handler) {
   const conn = useConnection();
   const latest = useRef(handler);
   latest.current = handler;
-  useEffect(
-    () =>
-      conn.onEvent((e) => {
-        if (!e.source) latest.current(e.topic, e.data);
-      }),
-    [conn],
-  );
+  useEffect(() => conn.onEvent((e) => latest.current(e.topic, e.data)), [conn]);
 }
 
 // useLoad calls load(conn) when the component mounts, when any of deps
