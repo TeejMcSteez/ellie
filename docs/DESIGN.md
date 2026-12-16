@@ -436,7 +436,7 @@ Rules, checked by a test in `internal/archtest` that parses every package's impo
 
 ### Persistence
 
-One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries, routines, memory, idempotency_keys, tokens.
+One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries, routines, memory, idempotency_keys, tokens; each build stage adds the tables it uses in a new migration. `store` returns its own plain row types and the errors `ErrNotFound` and `ErrConflict`; which task states exist and which moves are legal is decided in `task`, while `store` only refuses a move from a state the task is no longer in.
 
 ### Configuration
 

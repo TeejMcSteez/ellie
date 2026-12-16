@@ -12,6 +12,11 @@ linters:
     - staticcheck
     - unused
   settings:
+    errcheck:
+      exclude-functions:
+        # A failed iteration is reported by Rows.Err, which callers check;
+        # Close after it only releases the connection.
+        - (*database/sql.Rows).Close
     revive:
       rules:
         - name: exported
