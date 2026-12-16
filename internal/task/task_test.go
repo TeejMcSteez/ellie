@@ -70,6 +70,7 @@ func TestCanMove(t *testing.T) {
 	}{
 		{Queued, Working, true},
 		{Queued, Canceled, true},
+		{Queued, Failed, true},
 		{Queued, Done, false},
 		{Working, NeedsInput, true},
 		{Working, Done, true},

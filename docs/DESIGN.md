@@ -36,6 +36,7 @@ flowchart LR
     SRV["server: HTTP, WebSocket, auth"]
     GWY["gateway: router, child supervisor"]
     CHAT["chat: messages, threads"]
+    DISP["dispatch: who answers what"]
     TASK["task: tasks, steps, states"]
     RUN["run: pool, per-session queue, cancel"]
     LOOP["agent: model and tool loop"]
@@ -50,13 +51,14 @@ flowchart LR
   UI -->|"JSON frames over WS"| SRV
   CLI -->|"JSON frames over WS"| SRV
   SRV --> GWY
-  GWY --> CHAT
-  GWY --> TASK
+  GWY --> DISP
   GWY --> SCHED
   GWY -->|"Peer.Call"| KIDS
+  DISP --> CHAT
+  DISP --> TASK
+  DISP --> RUN
   CHAT --> DB
   TASK --> DB
-  TASK --> RUN
   RUN --> LOOP
   LOOP --> PROV
   PROV --> API
@@ -181,7 +183,8 @@ type Peer interface {
     Events(ctx context.Context) (<-chan protocol.Event, error)
 }
 
-// Handler serves one method on this gateway.
+// Handler serves one method on this gateway. A *protocol.Error reaches the caller as is;
+// any other error is logged and reaches the caller as internal.
 type Handler func(ctx context.Context, params json.RawMessage) (any, error)
 
 func New(cfg Config, deps Deps) (*Gateway, error)
@@ -191,7 +194,9 @@ func (g *Gateway) Call(ctx context.Context, req protocol.Request) (json.RawMessa
 func (g *Gateway) Events(ctx context.Context) (<-chan protocol.Event, error)
 ```
 
-`remote.Client` dials a child's WebSocket, authenticates as `parent`, and implements `Peer`. Because local and remote children share one interface, the router has no special cases.
+`remote.Client` dials a child's WebSocket, authenticates as `parent`, and implements `Peer`. Because local and remote children share one interface, the router has no special cases. `Peer` and `Mount` arrive with child gateways in stage 8; until then a request with a non-empty target is `not_found`.
+
+The methods are listed in one table in `gateway/methods.go`, each with typed params and result: `gateway.info`, `chat.send`, `chat.list`, `thread.get`, `task.list`, `task.get` (with its transcript), `task.create`, `task.cancel`, `run.approve`, `run.deny`, `memory.get` and `memory.set`. Params are decoded strictly, so an unknown field is a `bad_request` rather than silently ignored. `chat.send` posts to the main conversation only; replying inside a task's thread comes with `message_task`.
 
 ### Chat and threads (`internal/chat`)
 
@@ -240,6 +245,7 @@ stateDiagram-v2
   working --> done
   working --> failed
   needs_input --> failed: Ellie stopped
+  queued --> failed: no agent to run it
   queued --> canceled
   working --> canceled
   needs_input --> canceled
@@ -324,7 +330,21 @@ func (g *Gate) Wait(ctx context.Context, callID string) (approved bool, err erro
 func (g *Gate) Decide(callID string, approve bool) error
 ```
 
-When a tool has `NeedsApproval`, the loop publishes `approval.requested`, moves the task to `needs_input`, and blocks on that run until `run.approve` or `run.deny` arrives or the run is canceled. Built-in tools in v1: `reply`, `start_task`, `message_task`, `update_task`, `finish_task`, `memory_read`, `memory_write` and `http_fetch` (approval required).
+When a tool has `NeedsApproval`, the loop publishes `approval.requested`, `dispatch` moves the task to `needs_input`, and the run blocks until `run.approve` or `run.deny` arrives or the run is canceled. Built-in tools so far, in `tool/builtin`: `start_task` for the coordinator, `update_task` (set the task's steps) for workers, and `memory_write` (replace the notes) for both. Each takes a small interface that `dispatch` fills, and the task tools are bound to the run's own task, so a worker cannot touch another task. Still to come: `message_task`, which sends a follow-up to a task and brings back the `blocked` state, and `http_fetch`, which needs approval.
+
+### Dispatch (`internal/dispatch`)
+
+`dispatch` is the one package that joins conversations and tasks to runs; `chat`, `task` and `run` know nothing of each other.
+
+| When | Session | What runs | What happens to its answer |
+| --- | --- | --- | --- |
+| You send a message in the main conversation | `main` | the coordinator, with the newest 50 main-conversation messages as history | posted as its reply in the main conversation |
+| A task is created (by the coordinator's `start_task` or by `task.create`) | the task's ID | the task's worker, with the task's transcript as history, starting from the brief | becomes the task's report and is posted in the task's thread |
+| A task finishes or fails | `main` | the coordinator again, after a note from Ellie with the report is posted in the main conversation | posted as its reply, so it can tell you |
+
+There is no `reply` or `finish_task` tool: an agent's final answer is its reply or its report, which leaves the model one less thing to get wrong. The gateway's notes are added to every agent's system prompt. In the coordinator's history, messages from Ellie (such as task reports) go in the person's turn, marked as not from the person, because a report can carry text the worker read on the web. A coordinator run that would only reread what an earlier run read is skipped, and if its own last reply is the newest message (because messages arrived while it was writing), the history ends with a note asking it to answer whatever that reply missed.
+
+At start, `Recover` fails the tasks a previous process left `working` or `needs_input` (their runs are gone) and queues the `queued` ones again. Canceling a task finishes it as `canceled` and stops its run; a task you cancel is not reported back to the coordinator.
 
 ### Providers (`internal/provider`)
 
@@ -398,7 +418,7 @@ func (s *Subscription) Dropped() uint64               // events lost because the
 
 ### Memory
 
-Each gateway keeps one markdown notes document in its store. It is read into agents' system prompts and changed only through `memory_write`. Nothing else is remembered between runs except chat, task and transcript rows.
+Each gateway keeps one markdown notes document in its store. It is added to every agent's system prompt and changed only through `memory_write` or by you with `memory.set`. Nothing else is remembered between runs except chat, task and transcript rows.
 
 ## 4. Package layout and dependency rules
 
@@ -406,7 +426,7 @@ Each gateway keeps one markdown notes document in its store. It is read into age
 cmd/ellie/           main: flags, config, signal handling, all wiring
 internal/
   config/              load and validate YAML, expand ${ENV} secrets
-  protocol/            wire types and method names; imports nothing internal
+  protocol/            wire types: frames, paths, errors; imports nothing internal
   bus/                 in-process pub/sub
   store/               SQLite, embedded migrations, one file per table group
   provider/            Provider interface and shared message types
@@ -420,10 +440,11 @@ internal/
     builtin/           reply, start_task, memory_*, http_fetch, ...
   agent/               Runner interface and the built-in Loop
   run/                 run Manager: pool, per-session queue, cancellation
+  dispatch/            who answers what: coordinator and worker runs, their history and reports
   chat/                messages and threads
   task/                tasks, steps, state machine
   routine/             scheduler
-  gateway/             router, method registry, child mounting and supervision
+  gateway/             method table and router, child mounting and supervision
     remote/            Peer implementation over WebSocket
   server/              HTTP and WebSocket transport, auth, static assets
 web/
@@ -443,10 +464,12 @@ flowchart TB
   cmd --> config
   server --> gateway
   server --> web
-  gateway --> chat
-  gateway --> task
+  gateway --> dispatch
   gateway --> routine
-  gateway --> run
+  dispatch --> chat
+  dispatch --> task
+  dispatch --> run
+  dispatch --> builtin
   run --> agent
   agent --> provider
   agent --> tool
@@ -462,9 +485,9 @@ flowchart TB
 
 Rules, checked by a test in `internal/archtest` that parses every package's imports and compares them with an allow list, so `go test` fails on a wrong arrow:
 
-1. Arrows point down only. Domain packages (`chat`, `task`, `routine`) never import `gateway`, `server` or `run`.
+1. Arrows point down only. Domain packages (`chat`, `task`, `routine`) never import `gateway`, `server`, `dispatch` or `run`, and `run` knows nothing of chats or tasks.
 2. `provider` and `tool` import no other internal package. `agent` imports only those two. None of them import `store`, `bus`, `chat`, `task` or `gateway`, so the agent core stays usable on its own.
-3. Interfaces are declared by the package that uses them. `agent` needs no storage, because its caller persists what a run returns; `tool/builtin` declares the small chat and task interfaces its tools call; `cmd/ellie` passes in the concrete services.
+3. Interfaces are declared by the package that uses them. `agent` needs no storage, because its caller persists what a run returns; `tool/builtin` declares the small task and memory interfaces its tools call, and `dispatch` fills them; `cmd/ellie` passes in the concrete services.
 4. Only `cmd/ellie` constructs and connects concrete types. No `init()` side effects, no package-level mutable state, no service locator.
 
 ## 5. Runtime model

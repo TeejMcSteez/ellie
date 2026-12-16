@@ -43,7 +43,7 @@ const (
 // moves lists the legal moves out of each state. Done, Failed and Canceled
 // are final.
 var moves = map[State][]State{
-	Queued:     {Working, Canceled},
+	Queued:     {Working, Failed, Canceled},
 	Working:    {NeedsInput, Done, Failed, Canceled},
 	NeedsInput: {Working, Failed, Canceled},
 }

@@ -195,9 +195,11 @@ func (m *Manager) Decide(callID string, approve bool) error {
 	return nil
 }
 
-// dispatch starts waiting jobs while run slots are free. m.mu must be held.
+// dispatch starts waiting jobs while run slots are free. It starts nothing
+// before Run or once Run's context has ended, even before Run has noticed.
+// m.mu must be held.
 func (m *Manager) dispatch() {
-	for m.ctx != nil && !m.closed && m.running < m.limit && len(m.ready) > 0 {
+	for m.ctx != nil && m.ctx.Err() == nil && m.running < m.limit && len(m.ready) > 0 {
 		id := m.ready[0]
 		m.ready = m.ready[1:]
 		s := m.sessions[id]

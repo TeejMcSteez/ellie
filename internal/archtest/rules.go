@@ -7,7 +7,7 @@ package archtest
 var ModuleRules = Rules{
 	"cmd/ellie": {
 		"internal/agent", "internal/bus", "internal/chat", "internal/config",
-		"internal/gateway", "internal/gateway/remote", "internal/protocol",
+		"internal/dispatch", "internal/gateway", "internal/gateway/remote", "internal/protocol",
 		"internal/provider", "internal/provider/anthropic", "internal/provider/ollama",
 		"internal/provider/openai", "internal/routine", "internal/run",
 		"internal/server", "internal/store", "internal/task", "internal/tool",
@@ -41,7 +41,16 @@ var ModuleRules = Rules{
 	"internal/task":    {"internal/bus", "internal/protocol", "internal/store"},
 	"internal/routine": {"internal/bus", "internal/protocol", "internal/store"},
 
-	"internal/gateway":        {"internal/bus", "internal/chat", "internal/protocol", "internal/routine", "internal/run", "internal/task"},
+	// dispatch is the one package that joins conversations and tasks to runs.
+	"internal/dispatch": {
+		"internal/agent", "internal/bus", "internal/chat", "internal/protocol", "internal/provider",
+		"internal/run", "internal/task", "internal/tool", "internal/tool/builtin",
+	},
+
+	"internal/gateway": {
+		"internal/bus", "internal/chat", "internal/dispatch", "internal/protocol", "internal/routine",
+		"internal/run", "internal/task",
+	},
 	"internal/gateway/remote": {"internal/gateway", "internal/protocol"},
 	"internal/server":         {"internal/gateway", "internal/protocol", "web"},
 }
