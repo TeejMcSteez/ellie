@@ -20,7 +20,7 @@ Ellie is a self-hosted personal agent harness written in Go. You talk to a coord
 - Runtime plugin loading. Extensions are compiled in and registered in `main`; Go's `plugin` package is fragile across builds.
 - Multiple users or tenants per gateway. One owner per gateway; separate people get separate gateways.
 - Horizontal scaling of a single gateway, Postgres, vector memory, mobile apps, and sandboxed code execution.
-- NAT traversal. Ellie never opens a connection from a child back to its parent and has no relay. To reach a gateway on another network, put the machines on a private network such as Tailscale or NetBird and point the parent at the child's address there.
+- NAT traversal. Ellie never opens a connection from a child back to its parent and has no relay. A parent reaches a child by dialing its WebSocket, so any network that carries one works: the same machine, a LAN, a private network such as Tailscale or NetBird, or the open internet with TLS. To reach a gateway behind NAT, put both machines on such a private network and point the parent at the child's address there.
 
 ## 2. Architecture overview
 
@@ -94,9 +94,9 @@ How the tree behaves:
 | Routing down | `Call` with `target: "work/research"` is forwarded to child `work` with target `research`, and so on. Each hop strips one segment. |
 | Events up | A parent subscribes to each child's events and republishes them with the child's ID prefixed to `source`. A client on the root sees `source: "work/research"`. |
 | Ownership | Each gateway owns its own store, providers, agents, tasks and routines. A parent never reads a child's database; it only calls the child's methods. |
-| Unaware children | A child does not know it has a parent. Being a parent is just being a client with the `parent` role. Any gateway can be run alone. |
+| Unaware children | A child does not know it has a parent. Being a parent is just being a client with a token the child issued. Any gateway can be run alone. |
 | Failure isolation | Each child is supervised. A panic, a return from `Run` or a lost connection marks the child down, publishes `gateway.child.down`, and calls to it fail fast with `unavailable`. The parent keeps running and restarts or reconnects after 1 second, doubling up to 30 seconds, and back to 1 second once a child has served for a minute. `gateway.child.up` says it is back. |
-| No cycles | Every gateway has a random instance ID. The connect handshake returns the child's instance ID and those of its descendants; a parent refuses a mount that would include itself. |
+| No cycles | Every gateway has a random instance ID. The connect handshake returns the child's instance ID and those of its descendants that are up; a parent refuses a mount that would include itself. Two gateways that dial each other at the same moment each see the other without itself, so paths are also capped at 16 gateways: a parent drops a child whose events come from deeper, and the next connect finds the loop. |
 | Lifecycle | Parent context cancellation stops in-process children. Remote children keep running when the parent goes away; the parent just reconnects. |
 
 Clients choose which gateway they show. The web UI has a picker in its header that lists the tree, built by calling `gateway.info` down from the root, and marks children that are down; the chat, task list, task pages and approvals below it all show the one picked. `ellie chat` and `ellie tasks` take `-gateway work/research`. An approval waiting in a child therefore shows only once that child is picked.
@@ -172,7 +172,7 @@ type Error struct {
 }
 ```
 
-Signing in happens on the HTTP request that opens a connection (see Authentication). The first frame on a connection is a `connect` request carrying the protocol version; the answer carries the gateway's ID, and from stage 9 its instance ID and its descendants'. No other request is answered before it. After it, requests run concurrently (up to 16 at a time per connection) and are answered as they finish, and every event the gateway publishes is sent. A frame that is not a valid request closes the connection. The same method dispatch is also exposed as `POST /rpc` so it can be driven with `curl`: the body is `{method, target, params}`, and the answer is `{result}` or `{error}` with the HTTP status for its code. A call is never resent: if the connection drops before its answer comes, the client reports the call as failed, because the gateway may already have acted on it. After reconnecting, the web UI reloads what it shows, since events published while it was away are lost. A client that never resends needs no idempotency keys, so the keys planned earlier were dropped in stage 7.
+Signing in happens on the HTTP request that opens a connection (see Authentication). The first frame on a connection is a `connect` request carrying the protocol version; the answer carries the gateway's ID, its instance ID and those of its descendants that are up. No other request is answered before it. After it, requests run concurrently (up to 16 at a time per connection) and are answered as they finish, and every event the gateway publishes is sent. A frame that is not a valid request closes the connection. The same method dispatch is also exposed as `POST /rpc` so it can be driven with `curl`: the body is `{method, target, params}`, and the answer is `{result}` or `{error}` with the HTTP status for its code. A call is never resent: if the connection drops before its answer comes, the client reports the call as failed, because the gateway may already have acted on it. After reconnecting, the web UI reloads what it shows, since events published while it was away are lost. A client that never resends needs no idempotency keys, so the keys planned earlier were dropped in stage 7.
 
 ### Gateway (`internal/gateway`)
 
@@ -189,11 +189,14 @@ type Peer interface {
 // has failed and the parent replaces it.
 type Child interface {
     Peer
+    // Instances returns the instance IDs of the child and its descendants that are up.
+    Instances() []string
     Run(ctx context.Context) error
 }
 
-// NewChild builds a fresh child. The parent calls it when it starts and again after each failure.
-type NewChild func() (Child, error)
+// NewChild builds a fresh child: opens an in-process one, or dials a remote one. The parent
+// calls it when it starts and again after each failure.
+type NewChild func(ctx context.Context) (Child, error)
 
 // Handler serves one method on this gateway. A *protocol.Error reaches the caller as is;
 // any other error is logged and reaches the caller as internal.
@@ -206,7 +209,7 @@ func (g *Gateway) Call(ctx context.Context, req protocol.Request) (json.RawMessa
 func (g *Gateway) Events(ctx context.Context) (<-chan protocol.Event, error)
 ```
 
-`remote.Client` dials a child's WebSocket, authenticates as `parent`, and implements `Peer`. Because local and remote children share one interface, the router has no special cases. An in-process child is a `*Gateway` with its store, which it closes when `Run` returns; `cmd/ellie` builds them from config. The parent subscribes to a new child's events before running it, so none are missed, and forwards them with `bus.Forward`, which keeps the child's `seq`. A request whose target names no child is `not_found`; one for a child that is down is `unavailable`. `gateway.info` lists the children and whether each is up. The `RestartPolicy` planned earlier was dropped in stage 8: a child is always restarted, and one that should stay down is left out of the config. The gateway does not tag its own log lines with its ID, because only the caller knows its path in the tree.
+`remote.Client` is one connection to a child's WebSocket: `Dial` signs in with a token the child issued and completes connect, `Call` sends a request and waits for its answer, and `Run` reads until the connection ends. It implements `Child`, and is never reconnected: when its `Run` returns, the parent's supervisor dials a new one with the usual backoff, so a remote child that restarts or drops off the network is down for a moment and then back. Calls waiting when the connection drops fail as `unavailable`, never resent. The package knows nothing about the network in between. Because local and remote children share one interface, the router has no special cases. An in-process child is a `*Gateway` with its store, which it closes when `Run` returns; `cmd/ellie` builds them from config. The parent subscribes to a new child's events before running it, so none are missed, and forwards them with `bus.Forward`, which keeps the child's `seq`. A request whose target names no child is `not_found`; one for a child that is down is `unavailable`. `gateway.info` lists the children and whether each is up. The `RestartPolicy` planned earlier was dropped in stage 8: a child is always restarted, and one that should stay down is left out of the config. The gateway does not tag its own log lines with its ID, because only the caller knows its path in the tree.
 
 The methods are listed in one table in `gateway/methods.go`, each with typed params and result: `gateway.info`, `chat.send`, `chat.list`, `thread.get`, `task.list`, `task.get` (with its transcript), `task.create`, `task.cancel`, `run.pending` (the tool calls waiting for a decision, so a page opened later still shows them), `run.approve`, `run.deny`, `memory.get` and `memory.set`. Params are decoded strictly, so an unknown field is a `bad_request` rather than silently ignored. `chat.send` posts to the main conversation only; replying inside a task's thread comes with `message_task`.
 
@@ -542,15 +545,20 @@ children:
   - id: work
     inline: ./work.yaml            # in-process child with its own config and data dir
   - id: lab
-    remote: { url: wss://lab.local:7420/ws, token: "${LAB_LINK_TOKEN}" }
+    remote: { url: https://lab.local:7420, token: "${LAB_TOKEN}", ca: lab-ca.pem }
 ```
+
+A remote child's `url` is its address in the same form `ellie login` takes. `ca`, if set, is a PEM file of the only certificates to trust for it, for a gateway with a certificate it made itself; without it the system's authorities are trusted. A gateway serves HTTPS when its file has `tls: { cert, key }`. Exactly one of `inline` and `remote` is set.
 
 An inline child's file is a complete config of its own, and its path is taken from the folder of the file that names it. Its `id` must match the ID it is listed under, and its `listen` is unused, since it is reached only through its parent. `config.Load` reads the whole tree and refuses a file that includes itself, directly or through its children, and two gateways sharing a `data_dir`, as two children with the same ID and the default `data_dir` would.
 
 ### Authentication
 
 - **You to a gateway.** A gateway with no tokens yet, or started with `ellie serve -setup`, prints a one-time setup token. `POST /auth/setup` exchanges it for a long-lived token: `ellie login` saves that in `~/.ellie/cli.json` (readable only by you), and a browser gets it as an `HttpOnly`, `SameSite=Strict` cookie. Only a SHA-256 hash of each token is stored; tokens are 130 random bits, so there is nothing to guess. `/rpc` and `/ws` take the token as `Authorization: Bearer` or the cookie, and refuse any request whose `Origin` is another site, so a page elsewhere cannot use the cookie; the two sign-in routes refuse such requests too, so no other site can set it. `POST /auth/session` sets the cookie from a long-lived token, so a browser can sign in with the token `ellie login` saved. The UI's pages are served with a Content-Security-Policy that allows only the gateway's own scripts, styles and connections and forbids framing. The default listen address is loopback.
-- **Parent to remote child.** The parent always dials the child; a child never dials out. Each link has its own token, listed by hash in the child's config with the `parent` role. TLS is required unless the address is loopback, a Unix socket, or on a private overlay network you declare as trusted in config (such as a Tailscale or NetBird interface, which already encrypts traffic). The `parent` role may call methods and subscribe to events, but cannot read the child's config or tokens.
+- **Parent to remote child.** The parent always dials the child; a child never dials out. The parent signs in with an ordinary token: on the child, `ellie serve -setup` prints a setup token, and `ellie login -url <child> -print <setup token>`, run anywhere that reaches the child, prints the long-lived token for the parent's config instead of saving it. Each link gets its own token, so dropping one link's leaves the others. A separate `parent` role was planned and dropped in stage 9: a parent needs every method a person has, no method reads a gateway's config or tokens, and one kind of token keeps the server simple. An `http://` address to a host that is not loopback is refused unless the child entry says `plaintext: true`. The trade-offs, in the order to prefer them:
+  - **A private network** (Tailscale, NetBird, WireGuard). It encrypts and admits only your machines, so `plaintext: true` is fine, and the child can listen on that interface alone. Nothing else to manage.
+  - **A LAN.** Use `tls` with a certificate the child makes itself and `ca` in the parent, or `plaintext: true` if everyone on the network is trusted with the token and the conversation.
+  - **The open internet.** Use `tls` with a certificate from a public authority. The token is the only lock, so keep it secret. A gateway that serves without TLS where other machines can reach it says so in its log when it starts.
 - **Trust.** Events and results from a child are data. A child cannot approve a tool call in its parent, and an agent never treats text from another gateway as your instruction.
 
 ### Logging
@@ -602,7 +610,7 @@ Adding either means one new package, one line in the registry in `cmd/ellie`, an
 | Where the code lives | A private GitHub repository you create. Until you share it, the code lives in this project's shared folder (`ellie/`) as a local git repository; nothing is pushed anywhere. |
 | Frontend | React with JSX, built by esbuild's Go API (see section 7). |
 | Providers | Anthropic, OpenAI-compatible, and Ollama (section 3). |
-| Networking | Everything connects locally or parent to child. NAT traversal is left to Tailscale, NetBird or similar (section 1). |
+| Networking | Everything connects locally or parent to child over a WebSocket, on whatever network carries it. NAT traversal is left to Tailscale, NetBird or similar (section 1). |
 | Scope | Core first: stages 0 to 9. Routines, chat platforms and other extras come after. |
 
 ## 9. Build plan
@@ -620,6 +628,6 @@ Each stage is one pull request with tests, and leaves `main` building and runnab
 | 6. Server and CLI | HTTP and WebSocket transport, auth, `/rpc`, `ellie chat` and `ellie tasks` commands | End-to-end test over a real socket with the fake provider |
 | 7. Web UI | Embedded React app built with esbuild: main chat, threads, task list with states, live streaming, approve and deny | Served from the binary; browser smoke test script |
 | 8. Nested gateways in-process | `Mount`, path routing, event forwarding with source prefixes, supervision and restart | Tree of three in one process; a panicking child is restarted while the root keeps serving |
-| 9. Remote children | `remote.Client`, parent tokens, TLS rule, cycle check, reconnect with backoff | Two processes in a test; kill and restart the child; cycle mount refused |
+| 9. Remote children | `remote.Client`, `login -print` tokens, TLS and the plaintext rule, cycle check and depth cap, reconnect with backoff | Two gateways over real sockets with HTTPS and a self-made certificate; stop and restart the child; a gateway mounted on itself refused |
 | 10. Routines | Scheduler, routine methods, UI page | Fake clock test fires on schedule; a routine's approval-gated tool waits |
 | 11. README and SDK guide | README with setup, config reference, and the two SDK seams with a worked example | A reviewer can add a provider by following it |

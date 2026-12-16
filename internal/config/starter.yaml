@@ -2,6 +2,9 @@ id: root
 # listen: 127.0.0.1:7420
 # data_dir: ~/.ellie/root
 # coordinator: coordinator
+# tls:
+#   cert: cert.pem
+#   key: key.pem
 
 providers:
   local:
@@ -35,3 +38,7 @@ agents:
 # children:
 #   - id: work
 #     inline: work.yaml
+#   - id: lab
+#     remote:
+#       url: https://lab.example:7420
+#       token: ${LAB_TOKEN}

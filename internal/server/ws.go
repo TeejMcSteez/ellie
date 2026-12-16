@@ -112,7 +112,7 @@ func (s *Server) handshake(ctx context.Context, conn *websocket.Conn) error {
 		_ = writeFrame(ctx, conn, protocol.NewResponseFrame(f.ID, nil, perr))
 		return fmt.Errorf("%w: %w", errProtocol, perr)
 	}
-	res, err := json.Marshal(protocol.ConnectResult{Protocol: protocol.Version, GatewayID: s.gatewayID})
+	res, err := json.Marshal(protocol.ConnectResult{Protocol: protocol.Version, GatewayID: s.gatewayID, Instances: s.gw.Instances()})
 	if err != nil {
 		return err
 	}

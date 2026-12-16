@@ -129,8 +129,11 @@ func (e env) serve(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	url := "http://" + a.ln.Addr().String()
+	url := a.url()
 	log.Info("serving", "gateway", cfg.ID, "url", url)
+	if !a.tls && reachable(a.ln.Addr()) {
+		log.Warn("serving without TLS where other machines can reach it: tokens and conversations cross the network readable unless the network encrypts them, as Tailscale and WireGuard do")
+	}
 	if a.setupToken != "" {
 		if _, err := fmt.Fprintf(e.stderr, "\nSetup token: %s\nSign in from this machine with:\n  ellie login -url %s %s\n\n", a.setupToken, url, a.setupToken); err != nil {
 			return errors.Join(err, a.close())
@@ -139,10 +142,13 @@ func (e env) serve(ctx context.Context, args []string) error {
 	return a.run(ctx)
 }
 
-// login exchanges a setup token and saves the long-lived token it gets.
+// login exchanges a setup token for a long-lived token and saves it, or
+// with -print prints it for a parent gateway's config instead.
 func (e env) login(ctx context.Context, args []string) error {
 	fs := e.flags("login")
 	url := fs.String("url", "http://"+config.DefaultListen, "the gateway's address")
+	ca := fs.String("ca", "", "a PEM file of the only certificates to trust for an https address, for a gateway with its own certificate")
+	printToken := fs.Bool("print", false, "print the token instead of saving it, to give to a parent gateway")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -150,11 +156,29 @@ func (e env) login(ctx context.Context, args []string) error {
 		return fmt.Errorf("login takes the setup token the gateway printed\n\n%w", errUsage)
 	}
 	base := strings.TrimRight(*url, "/")
-	token, err := exchangeSetup(ctx, e.http, base, fs.Arg(0))
+	caPath := *ca
+	if caPath != "" {
+		if !strings.HasPrefix(base, "https://") {
+			return errNoCA
+		}
+		var err error
+		if caPath, err = filepath.Abs(caPath); err != nil {
+			return err
+		}
+	}
+	hc, err := httpClient(e.http, caPath)
 	if err != nil {
 		return err
 	}
-	if err := saveCredentials(e.credsPath, credentials{URL: base, Token: token}); err != nil {
+	token, err := exchangeSetup(ctx, hc, base, fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if *printToken {
+		_, err = fmt.Fprintln(e.stdout, token)
+		return err
+	}
+	if err := saveCredentials(e.credsPath, credentials{URL: base, Token: token, CA: caPath}); err != nil {
 		return fmt.Errorf("signed in, but could not save the token: %w", err)
 	}
 	_, err = fmt.Fprintf(e.stdout, "Signed in to %s.\n", base)
@@ -173,7 +197,11 @@ func (e env) client(target string) (client, error) {
 		return client{}, fmt.Errorf("-gateway: %w", err)
 	}
 	creds, err := loadCredentials(e.credsPath, e.getenv)
-	return client{creds: creds, http: e.http, target: path}, err
+	if err != nil {
+		return client{}, err
+	}
+	hc, err := httpClient(e.http, creds.CA)
+	return client{creds: creds, http: hc, target: path}, err
 }
 
 // chat sends one message to the main conversation and prints the first

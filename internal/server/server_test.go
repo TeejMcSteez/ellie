@@ -34,6 +34,8 @@ func (g *fakeGateway) Call(_ context.Context, req protocol.Request) (json.RawMes
 	return json.Marshal(map[string]any{"method": req.Method, "target": req.Target, "params": req.Params})
 }
 
+func (g *fakeGateway) Instances() []string { return []string{"inst-1"} }
+
 func (g *fakeGateway) Events(ctx context.Context) (<-chan protocol.Event, error) {
 	out := make(chan protocol.Event)
 	go func() {
@@ -243,7 +245,8 @@ func TestWebSocket(t *testing.T) {
 
 	res := connect(t, conn, protocol.Version)
 	var info protocol.ConnectResult
-	if err := json.Unmarshal(res.Result, &info); err != nil || res.ID != "c" || info.GatewayID != "root" || info.Protocol != protocol.Version {
+	if err := json.Unmarshal(res.Result, &info); err != nil || res.ID != "c" || info.GatewayID != "root" || info.Protocol != protocol.Version ||
+		len(info.Instances) != 1 || info.Instances[0] != "inst-1" {
 		t.Fatalf("connect answered %+v (%v)", res, err)
 	}
 

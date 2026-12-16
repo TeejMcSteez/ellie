@@ -14,6 +14,7 @@ var starterEnv = env(map[string]string{
 	StarterModelEnv:     "small",
 	"ANTHROPIC_API_KEY": "key-1",
 	"OPENAI_API_KEY":    "key-2",
+	"LAB_TOKEN":         "token-1",
 })
 
 // uncommented returns the starter file with every commented-out setting

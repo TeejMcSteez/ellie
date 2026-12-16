@@ -24,6 +24,7 @@ import (
 type Gateway interface {
 	Call(ctx context.Context, req protocol.Request) (json.RawMessage, error)
 	Events(ctx context.Context) (<-chan protocol.Event, error)
+	Instances() []string // sent in the connect answer
 }
 
 // Tokens is where hashes of sign-in tokens are kept. *store.Store implements it.

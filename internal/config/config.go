@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -39,6 +41,7 @@ var kinds = []string{KindAnthropic, KindOpenAI, KindOllama}
 type Config struct {
 	ID          string              `yaml:"id"`
 	Listen      string              `yaml:"listen"`      // host:port; DefaultListen if empty
+	TLS         *TLS                `yaml:"tls"`         // nil serves plain HTTP
 	DataDir     string              `yaml:"data_dir"`    // ~/.ellie/<id> if empty; relative to the file
 	Coordinator string              `yaml:"coordinator"` // DefaultCoordinator if empty
 	Providers   map[string]Provider `yaml:"providers"`
@@ -46,12 +49,33 @@ type Config struct {
 	Children    []Child             `yaml:"children"`
 }
 
-// Child is a gateway this one owns and runs in the same process. It is
-// reached only through this gateway, so its own listen address is unused.
+// TLS is the certificate a gateway serves HTTPS with. Paths are relative to
+// the config file.
+type TLS struct {
+	Cert string `yaml:"cert"` // PEM certificate chain
+	Key  string `yaml:"key"`  // PEM private key
+}
+
+// Child is a gateway this one owns. Exactly one of Inline and Remote is set:
+// an inline child runs in this process and is reached only through this
+// gateway, so its own listen address is unused; a remote child is a gateway
+// serving somewhere else.
 type Child struct {
 	ID     string  `yaml:"id"`     // its name under this gateway; must match the id in its file
 	Inline string  `yaml:"inline"` // its config file; relative to this file
-	Config *Config `yaml:"-"`      // its loaded config; set by Load
+	Remote *Remote `yaml:"remote"`
+	Config *Config `yaml:"-"` // an inline child's loaded config; set by Load
+}
+
+// Remote says how to reach a child gateway that serves somewhere else.
+type Remote struct {
+	URL   string `yaml:"url"`   // its address, as given to ellie login: https://host:port
+	Token string `yaml:"token"` // a token it issued, such as ${LAB_TOKEN}
+	CA    string `yaml:"ca"`    // PEM certificates to trust for it instead of the system's; relative to this file
+	// Plaintext allows an http:// URL to a host that is not loopback. Without
+	// TLS the token and everything said cross the network readable, so set
+	// it only when the network itself encrypts, as Tailscale and WireGuard do.
+	Plaintext bool `yaml:"plaintext"`
 }
 
 // Provider is one model API the gateway can call.
@@ -110,15 +134,24 @@ func load(path string, ancestors []string) (Config, error) {
 		return Config{}, fmt.Errorf("config %s: %w", path, err)
 	}
 	dir := filepath.Dir(path)
-	if !filepath.IsAbs(cfg.DataDir) {
-		cfg.DataDir = filepath.Join(dir, cfg.DataDir)
+	resolve := func(p *string) {
+		if *p != "" && !filepath.IsAbs(*p) {
+			*p = filepath.Join(dir, *p)
+		}
+	}
+	resolve(&cfg.DataDir)
+	if cfg.TLS != nil {
+		resolve(&cfg.TLS.Cert)
+		resolve(&cfg.TLS.Key)
 	}
 	ancestors = append(slices.Clip(ancestors), abs)
 	for i := range cfg.Children {
 		c := &cfg.Children[i]
-		if !filepath.IsAbs(c.Inline) {
-			c.Inline = filepath.Join(dir, c.Inline)
+		if c.Remote != nil {
+			resolve(&c.Remote.CA)
+			continue
 		}
+		resolve(&c.Inline)
 		child, err := load(c.Inline, ancestors)
 		if err != nil {
 			return Config{}, err
@@ -144,7 +177,9 @@ func checkDataDirs(cfg Config) error {
 			owner[cfg.DataDir] = path
 		}
 		for _, c := range cfg.Children {
-			walk(*c.Config, path+"/"+c.ID)
+			if c.Config != nil { // a remote child keeps its data elsewhere
+				walk(*c.Config, path+"/"+c.ID)
+			}
 		}
 	}
 	walk(cfg, cfg.ID)
@@ -281,9 +316,45 @@ func (c Config) Validate() error {
 			add("children: two are named %q", child.ID)
 		}
 		ids[child.ID] = true
-		if child.Inline == "" {
-			add("child %s: inline is required", child.ID)
+		switch {
+		case (child.Inline == "") == (child.Remote == nil):
+			add("child %s: set one of inline and remote", child.ID)
+		case child.Remote != nil:
+			if err := child.Remote.validate(); err != nil {
+				add("child %s: %w", child.ID, err)
+			}
 		}
 	}
+	if c.TLS != nil && (c.TLS.Cert == "" || c.TLS.Key == "") {
+		add("tls: cert and key are both required")
+	}
 	return errors.Join(errs...)
+}
+
+// validate checks the address and token, and that the link is encrypted
+// unless it stays on this machine or the file says the network does it.
+func (r Remote) validate() error {
+	u, err := url.Parse(r.URL)
+	switch {
+	case err != nil:
+		return fmt.Errorf("remote url: %w", err)
+	case (u.Scheme != "http" && u.Scheme != "https") || u.Host == "":
+		return fmt.Errorf("remote url %q: give the gateway's address, such as https://lab.example:7420", r.URL)
+	case r.Token == "":
+		return errors.New("remote token is required")
+	case u.Scheme == "http" && !r.Plaintext && !loopback(u.Hostname()):
+		return fmt.Errorf("remote url %s is not encrypted: use https, or set plaintext: true if the network between encrypts (Tailscale, WireGuard)", r.URL)
+	case u.Scheme == "http" && r.CA != "":
+		return errors.New("remote ca applies to https only")
+	}
+	return nil
+}
+
+// loopback reports whether host names this machine.
+func loopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
 }

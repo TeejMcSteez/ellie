@@ -11,6 +11,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,10 +54,11 @@ type Deps struct {
 
 // Gateway routes requests to its methods and streams its events.
 type Gateway struct {
-	id      string
-	log     *slog.Logger
-	deps    Deps
-	methods map[string]Handler // filled by New, then only read
+	id       string
+	instance string // random, new each time the process starts; see Instances
+	log      *slog.Logger
+	deps     Deps
+	methods  map[string]Handler // filled by New, then only read
 
 	children map[string]*child // filled by Mount before Run, then only read
 
@@ -76,6 +78,7 @@ func New(cfg Config, deps Deps) (*Gateway, error) {
 	}
 	g := &Gateway{
 		id:         cfg.ID,
+		instance:   rand.Text(),
 		log:        log,
 		deps:       deps,
 		children:   map[string]*child{},
@@ -89,12 +92,29 @@ func New(cfg Config, deps Deps) (*Gateway, error) {
 // ID returns the gateway's ID.
 func (g *Gateway) ID() string { return g.id }
 
+// Instances returns this gateway's instance ID, which is random and new each
+// time the process starts, followed by those of its descendants that are up.
+// A parent refuses a child whose instances include its own, since mounting it
+// would make the tree a loop.
+func (g *Gateway) Instances() []string {
+	out := []string{g.instance}
+	for _, c := range g.children {
+		if peer, err := c.up(); err == nil {
+			out = append(out, peer.Instances()...)
+		}
+	}
+	return out
+}
+
 // Run recovers the tasks a previous process left behind, then runs agents
 // and the mounted children until ctx ends. It returns once every run and
 // every child has stopped. A child that fails is replaced; it never stops
 // this gateway.
 func (g *Gateway) Run(ctx context.Context) error {
 	if err := g.deps.Dispatch.Recover(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil // stopped while starting
+		}
 		return fmt.Errorf("gateway %s: recover tasks: %w", g.id, err)
 	}
 	var children sync.WaitGroup

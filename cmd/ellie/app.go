@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"ellie/internal/agent"
@@ -16,6 +18,7 @@ import (
 	"ellie/internal/config"
 	"ellie/internal/dispatch"
 	"ellie/internal/gateway"
+	"ellie/internal/gateway/remote"
 	"ellie/internal/provider"
 	"ellie/internal/provider/anthropic"
 	"ellie/internal/provider/ollama"
@@ -33,6 +36,7 @@ type app struct {
 	root   *node
 	server *server.Server
 	ln     net.Listener
+	tls    bool // whether ln serves HTTPS
 	// setupToken is the token printed for signing in, or "" when the
 	// gateway already has tokens and no new one was asked for.
 	setupToken string
@@ -91,7 +95,22 @@ func (a *app) listen(ctx context.Context, cfg config.Config, newSetup bool, log 
 	if a.ln, err = net.Listen("tcp", cfg.Listen); err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
+	if cfg.TLS != nil {
+		tc, err := serverTLS(*cfg.TLS)
+		if err != nil {
+			return errors.Join(err, a.ln.Close())
+		}
+		a.ln, a.tls = tls.NewListener(a.ln, tc), true
+	}
 	return nil
+}
+
+// url is the address the app serves at.
+func (a *app) url() string {
+	if a.tls {
+		return "https://" + a.ln.Addr().String()
+	}
+	return "http://" + a.ln.Addr().String()
 }
 
 // node is one gateway in this process and the store it owns. It is a
@@ -122,18 +141,43 @@ func newNode(ctx context.Context, cfg config.Config, path string, providers prov
 }
 
 // mountChildren mounts cfg's children on g. The parent builds each one when
-// it starts, and again to replace one that failed.
+// it starts, and again to replace one that failed: an inline child is
+// opened in this process, a remote one dialed.
 func mountChildren(g *gateway.Gateway, cfg config.Config, path string, providers providersFunc, log *slog.Logger) error {
 	for _, c := range cfg.Children {
-		childCfg, childPath := *c.Config, path+"/"+c.ID
-		err := g.Mount(c.ID, func() (gateway.Child, error) {
-			return newNode(context.Background(), childCfg, childPath, providers, log)
-		})
-		if err != nil {
+		var build gateway.NewChild
+		if c.Remote != nil {
+			rc, err := remoteConfig(*c.Remote)
+			if err != nil {
+				return fmt.Errorf("child %s: %w", c.ID, err)
+			}
+			build = func(ctx context.Context) (gateway.Child, error) { return remote.Dial(ctx, rc) }
+		} else {
+			childCfg, childPath := *c.Config, path+"/"+c.ID
+			build = func(ctx context.Context) (gateway.Child, error) {
+				return newNode(ctx, childCfg, childPath, providers, log)
+			}
+		}
+		if err := g.Mount(c.ID, build); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// remoteConfig turns a remote child's entry into what remote.Dial takes.
+func remoteConfig(r config.Remote) (remote.Config, error) {
+	tc, err := trusting(r.CA)
+	if err != nil {
+		return remote.Config{}, err
+	}
+	return remote.Config{URL: wsURL(r.URL), Token: r.Token, TLS: tc}, nil
+}
+
+// wsURL is the WebSocket address of the gateway at base, an http or https
+// address.
+func wsURL(base string) string {
+	return "ws" + strings.TrimPrefix(strings.TrimRight(base, "/"), "http") + "/ws"
 }
 
 // Run runs the gateway until ctx ends, then closes its store.

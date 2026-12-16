@@ -3,7 +3,9 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -25,16 +27,21 @@ type Peer interface {
 // Child is a gateway that this one owns and keeps running.
 type Child interface {
 	Peer
+	// Instances returns the child's instance ID and those of its descendants
+	// that are up; see Gateway.Instances.
+	Instances() []string
 	// Run serves until ctx ends. If it returns before then, with or without
 	// an error, or panics, the child has failed and is replaced. A panic in
 	// another goroutine the child started cannot be caught and still ends
-	// the process.
+	// the process. Run with a context that has already ended returns at once,
+	// still releasing what NewChild opened.
 	Run(ctx context.Context) error
 }
 
 // NewChild builds a child ready to Run. The parent calls it when it starts,
 // and again to replace a child that failed, so each call returns a fresh one.
-type NewChild func() (Child, error)
+// ctx ends when the parent stops; building may stop early then.
+type NewChild func(ctx context.Context) (Child, error)
 
 // Topics published when a child goes up or down. The data is ChildStatus.
 const (
@@ -64,7 +71,7 @@ type child struct {
 	build NewChild
 
 	mu     sync.RWMutex
-	peer   Peer   // nil while the child is down
+	peer   Child  // nil while the child is down
 	reason string // why it is down
 }
 
@@ -88,8 +95,8 @@ func (c *child) status() ChildStatus {
 	return ChildStatus{ID: c.id, Up: c.peer != nil, Error: c.reason}
 }
 
-// up returns c's peer, or an unavailable error while c is down.
-func (c *child) up() (Peer, error) {
+// up returns c's running instance, or an unavailable error while c is down.
+func (c *child) up() (Child, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.peer == nil {
@@ -102,7 +109,7 @@ func (c *child) up() (Peer, error) {
 	return c.peer, nil
 }
 
-func (c *child) set(peer Peer, reason string) {
+func (c *child) set(peer Child, reason string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.peer, c.reason = peer, reason
@@ -142,36 +149,65 @@ func (g *Gateway) runChild(ctx context.Context, c *child) (err error) {
 			err = fmt.Errorf("panic: %v", r)
 		}
 	}()
-	inst, err := c.build()
+	inst, err := c.build(ctx)
 	if err != nil {
 		return fmt.Errorf("start: %w", err)
 	}
+	if slices.Contains(inst.Instances(), g.instance) {
+		release(ctx, inst)
+		return fmt.Errorf("mounting it would make a loop: gateway %s is already part of it", g.id)
+	}
 
 	// Subscribe before running, so no event the child publishes is missed.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	events, err := inst.Events(ctx)
 	if err != nil {
+		release(ctx, inst)
 		return fmt.Errorf("watch events: %w", err)
 	}
 	var forwarding sync.WaitGroup
 	forwarding.Go(func() {
 		for e := range events {
-			g.deps.Bus.Forward(e.Prefixed(c.id))
+			e = e.Prefixed(c.id)
+			if e.Source.Depth() > protocol.MaxDepth {
+				// Two gateways that dialed each other at the same moment
+				// each saw the other without itself, so the check above
+				// passed. Dropping the child ends it; the next connect
+				// finds the loop.
+				cancel(errTooDeep)
+				continue // drain until the stream ends
+			}
+			g.deps.Bus.Forward(e)
 		}
 	})
 	defer func() {
-		cancel() // ends the stream, so forwarding can finish
+		cancel(nil) // ends the stream, so forwarding can finish
 		forwarding.Wait()
 	}()
 
 	c.set(inst, "")
 	g.publish(TopicChildUp, c.status())
 	defer c.set(nil, "it stopped")
-	if err := inst.Run(ctx); err != nil {
+	err = inst.Run(ctx)
+	if cause := context.Cause(ctx); errors.Is(cause, errTooDeep) {
+		return cause
+	}
+	if err != nil {
 		return err
 	}
 	return fmt.Errorf("it stopped without an error")
+}
+
+// errTooDeep ends a child whose events come from deeper than a path may go.
+var errTooDeep = fmt.Errorf("its events came through more than %d gateways, so it is probably mounted on this gateway in turn", protocol.MaxDepth)
+
+// release runs inst with a context that has already ended, so that it
+// releases what NewChild opened without serving.
+func release(ctx context.Context, inst Child) {
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	_ = inst.Run(ended)
 }
 
 // callChild forwards req to the child its target names, with the target's

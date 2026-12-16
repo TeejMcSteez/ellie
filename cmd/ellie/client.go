@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/coder/websocket"
 
@@ -23,6 +22,7 @@ import (
 type credentials struct {
 	URL   string `json:"url"`
 	Token string `json:"token"`
+	CA    string `json:"ca,omitempty"` // the only certificates to trust for URL; empty trusts the system's
 }
 
 // loadCredentials reads the saved credentials, if any, and applies the
@@ -137,8 +137,7 @@ type session struct {
 
 // dial opens a connection and sends connect.
 func (c client) dial(ctx context.Context) (*session, error) {
-	url := "ws" + strings.TrimPrefix(c.creds.URL, "http") + "/ws"
-	conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+	conn, _, err := websocket.Dial(ctx, wsURL(c.creds.URL), &websocket.DialOptions{
 		HTTPClient: c.http,
 		HTTPHeader: http.Header{"Authorization": {"Bearer " + c.creds.Token}},
 	})

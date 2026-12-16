@@ -93,6 +93,29 @@ agents:
 			},
 		},
 		{
+			name: "remote children and tls",
+			yaml: valid + `
+tls: { cert: c.pem }
+children:
+  - { id: both, inline: b.yaml, remote: { url: "https://b:7420", token: t } }
+  - { id: neither }
+  - { id: ws, remote: { url: "ws://lab:7420/ws", token: t } }
+  - { id: notoken, remote: { url: "https://lab:7420" } }
+  - { id: open, remote: { url: "http://192.168.1.20:7420", token: t } }
+  - { id: ca, remote: { url: "http://127.0.0.1:7420", token: t, ca: ca.pem } }
+`,
+			env: fullEnv,
+			want: []string{
+				"child both: set one of inline and remote",
+				"child neither: set one of inline and remote",
+				`child ws: remote url "ws://lab:7420/ws": give the gateway's address`,
+				"child notoken: remote token is required",
+				"child open: remote url http://192.168.1.20:7420 is not encrypted",
+				"child ca: remote ca applies to https only",
+				"tls: cert and key are both required",
+			},
+		},
+		{
 			name: "home needed for ~",
 			yaml: "id: root\n",
 			env:  env(nil),
@@ -211,6 +234,42 @@ func TestLoadChildren(t *testing.T) {
 	r := w.Children[0].Config
 	if r == nil || r.ID != "research" || r.DataDir != filepath.Join(dir, "data", "research") {
 		t.Fatalf("research = %+v, want its data_dir taken from its own file's folder", r)
+	}
+}
+
+func TestParseRemoteLinks(t *testing.T) {
+	for _, url := range []string{
+		"https://lab.example:7420",
+		"http://127.0.0.1:7420",
+		"http://[::1]:7420",
+		"http://localhost:7420",
+	} {
+		yaml := valid + "children: [{ id: lab, remote: { url: \"" + url + "\", token: t } }]\n"
+		if _, err := Parse([]byte(yaml), fullEnv); err != nil {
+			t.Errorf("%s: %v", url, err)
+		}
+	}
+	yaml := valid + "children: [{ id: lab, remote: { url: \"http://lab.tailnet:7420\", token: t, plaintext: true } }]\n"
+	if _, err := Parse([]byte(yaml), fullEnv); err != nil {
+		t.Errorf("plaintext link: %v", err)
+	}
+}
+
+func TestLoadRemote(t *testing.T) {
+	t.Setenv("HOME", "/home/teej")
+	dir := writeFiles(t, map[string]string{
+		"a.yaml": gatewayYAML("a", "tls: { cert: tls/c.pem, key: /etc/k.pem }\nchildren: [{ id: lab, remote: { url: \"https://lab:7420\", token: t, ca: lab.pem } }]\n"),
+	})
+	cfg, err := Load(filepath.Join(dir, "a.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLS.Cert != filepath.Join(dir, "tls", "c.pem") || cfg.TLS.Key != "/etc/k.pem" {
+		t.Errorf("tls = %+v, want the cert taken from the file's folder", cfg.TLS)
+	}
+	lab := cfg.Children[0]
+	if lab.Config != nil || lab.Remote.CA != filepath.Join(dir, "lab.pem") {
+		t.Errorf("lab = %+v, want no config and the ca taken from the file's folder", lab)
 	}
 }
 

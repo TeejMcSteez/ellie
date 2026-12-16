@@ -242,3 +242,12 @@ func TestNewRejectsBadID(t *testing.T) {
 		t.Error("New accepted an invalid ID")
 	}
 }
+
+func TestRunStoppedWhileStarting(t *testing.T) {
+	g, _ := newTest(t, nil, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := g.Run(ctx); err != nil {
+		t.Errorf("Run with an ended context = %v, want nil", err)
+	}
+}

@@ -18,4 +18,8 @@ type ConnectParams struct {
 type ConnectResult struct {
 	Protocol  int    `json:"protocol"`
 	GatewayID string `json:"gatewayId"`
+	// Instances holds the random instance ID of the gateway answering, first,
+	// then those of its descendants that are up. A parent uses them to refuse
+	// a child that would make the tree a loop.
+	Instances []string `json:"instances"`
 }

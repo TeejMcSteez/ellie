@@ -31,8 +31,8 @@ func (c localChild) Run(ctx context.Context) error {
 // Each build reopens the same store, as a restarted child would. mount, if
 // set, mounts the child's own children.
 func newChild(dir, id string, coordinator []fake.Turn, mount func(*Gateway) error) NewChild {
-	return func() (Child, error) {
-		g, st, err := newGateway(context.Background(), filepath.Join(dir, id+".db"), id, coordinator, nil)
+	return func(ctx context.Context) (Child, error) {
+		g, st, err := newGateway(ctx, filepath.Join(dir, id+".db"), id, coordinator, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -140,8 +140,8 @@ func TestChildRestart(t *testing.T) {
 	root.restartMin, root.restartMax = 50*time.Millisecond, 50*time.Millisecond
 	healthy := newChild(dir, "work", nil, nil)
 	var builds atomic.Int32
-	err := root.Mount("work", func() (Child, error) {
-		c, err := healthy()
+	err := root.Mount("work", func(ctx context.Context) (Child, error) {
+		c, err := healthy(ctx)
 		if err == nil && builds.Add(1) == 1 {
 			return panicky{c.(localChild)}, nil
 		}
@@ -180,7 +180,7 @@ func TestChildRestart(t *testing.T) {
 func TestCallDownChild(t *testing.T) {
 	root, _ := newTest(t, nil, nil)
 	root.restartMin, root.restartMax = time.Hour, time.Hour
-	if err := root.Mount("work", func() (Child, error) { return nil, errors.New("no such config") }); err != nil {
+	if err := root.Mount("work", func(context.Context) (Child, error) { return nil, errors.New("no such config") }); err != nil {
 		t.Fatal(err)
 	}
 	events, err := root.Events(t.Context())
@@ -214,7 +214,7 @@ func TestCallDownChild(t *testing.T) {
 
 func TestMountErrors(t *testing.T) {
 	g, _ := newTest(t, nil, nil)
-	build := func() (Child, error) { return nil, errors.New("unused") }
+	build := func(context.Context) (Child, error) { return nil, errors.New("unused") }
 	if err := g.Mount("work", build); err != nil {
 		t.Fatal(err)
 	}
@@ -222,5 +222,52 @@ func TestMountErrors(t *testing.T) {
 		if err := g.Mount(id, build); err == nil {
 			t.Errorf("Mount(%q) succeeded, want an error", id)
 		}
+	}
+}
+
+// echoing is a child whose events have already come a long way down, as
+// they do when two gateways are mounted on each other.
+type echoing struct{}
+
+func (echoing) Call(context.Context, protocol.Request) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
+func (echoing) Events(ctx context.Context) (<-chan protocol.Event, error) {
+	out := make(chan protocol.Event)
+	go func() {
+		defer close(out)
+		deep := protocol.Path(strings.Repeat("a/", protocol.MaxDepth-1) + "a")
+		select {
+		case out <- protocol.Event{Source: deep, Topic: "x", Data: json.RawMessage(`{}`)}:
+		case <-ctx.Done():
+			return
+		}
+		<-ctx.Done()
+	}()
+	return out, nil
+}
+
+func (echoing) Instances() []string { return []string{"other"} }
+
+func (echoing) Run(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
+
+func TestChildTooDeep(t *testing.T) {
+	root, _ := newTest(t, nil, nil)
+	if err := root.Mount("loop", func(context.Context) (Child, error) { return echoing{}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	events, err := root.Events(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, root)
+	down := waitEvent(t, events, func(e protocol.Event) bool { return e.Topic == TopicChildDown })
+	var status ChildStatus
+	if err := json.Unmarshal(down.Data, &status); err != nil || !strings.Contains(status.Error, "mounted on this gateway in turn") {
+		t.Errorf("%s = %s, want the child dropped as a loop", TopicChildDown, down.Data)
 	}
 }

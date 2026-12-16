@@ -42,6 +42,8 @@ func TestPathValidate(t *testing.T) {
 		{"work/", true},
 		{"work//research", true},
 		{"work/Research", true},
+		{Path(strings.Repeat("a/", MaxDepth-1) + "a"), false},
+		{Path(strings.Repeat("a/", MaxDepth) + "a"), true},
 	}
 	for _, tt := range tests {
 		err := tt.path.Validate()

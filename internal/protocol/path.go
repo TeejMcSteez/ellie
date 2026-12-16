@@ -36,12 +36,28 @@ func (p Path) Validate() error {
 	if p == "" {
 		return nil
 	}
+	if d := p.Depth(); d > MaxDepth {
+		return fmt.Errorf("path %q is %d gateways deep; the most is %d", p, d, MaxDepth)
+	}
 	for seg := range strings.SplitSeq(string(p), "/") {
 		if !ValidID(seg) {
 			return fmt.Errorf("path %q: invalid segment %q", p, seg)
 		}
 	}
 	return nil
+}
+
+// MaxDepth is how many gateways deep a path may go. It is far more than a
+// tree needs; what it stops is two gateways mounted on each other, whose
+// events would otherwise go round between them for ever.
+const MaxDepth = 16
+
+// Depth returns how many gateways down p leads: 0 for the empty path.
+func (p Path) Depth() int {
+	if p == "" {
+		return 0
+	}
+	return strings.Count(string(p), "/") + 1
 }
 
 // Split returns the first segment of p and the path that follows it. For

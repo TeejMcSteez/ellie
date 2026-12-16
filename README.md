@@ -48,8 +48,46 @@ with the token that `ellie login` saved in `~/.ellie/cli.json`:
 curl -H "Authorization: Bearer $TOKEN" -d '{"method":"task.list"}' http://127.0.0.1:7420/rpc
 ```
 
-The gateway listens on loopback only. To reach it from another machine, put
-both on a private network such as Tailscale or NetBird.
+The gateway listens on loopback only until you change `listen`.
+
+## Gateways on other machines
+
+A gateway can own a child gateway that serves somewhere else. The parent
+dials the child's WebSocket, so any network that carries one works. Set the
+child's `listen` to an address the parent can reach, such as its Tailscale
+address, and on the child's machine get a token for the parent:
+
+```sh
+ellie serve -setup                                    # prints a setup token
+ellie login -url https://lab.example:7420 -print <setup token>
+```
+
+Then list the child in the parent's config, with the token in the
+environment:
+
+```yaml
+children:
+  - id: lab
+    remote: { url: "https://lab.example:7420", token: "${LAB_TOKEN}" }
+```
+
+`ellie chat -gateway lab` and the gateway picker in the browser reach it
+through the parent. If the child goes away, the parent shows it as down and
+reconnects when it comes back.
+
+Choose how the link is protected:
+
+- **Tailscale, NetBird or WireGuard.** The network encrypts and lets in only
+  your machines, so plain `http://` is fine: add `plaintext: true` to the
+  child's entry. This is also the way through NAT.
+- **A LAN.** Give the child `tls: { cert: cert.pem, key: key.pem }` with a
+  certificate it made itself, and the parent `ca: cert.pem` to trust it.
+  Or use `plaintext: true` if you trust everyone on the network.
+- **The open internet.** Use `tls` with a certificate from a public
+  authority. The token is the only lock, so keep it secret.
+
+Without `plaintext: true`, a parent refuses an `http://` address that is not
+this machine.
 
 ## Develop
 
