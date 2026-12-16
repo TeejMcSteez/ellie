@@ -1,0 +1,533 @@
+# Ellie: design for a composable Go agent harness
+
+Status: approved Dec 16 2026, with the review decisions in section 8 folded in.
+
+Ellie is a self-hosted personal agent harness written in Go. You talk to a coordinator agent in a main chat; it hands longer work to worker agents that run as tasks in their own threads, and routines start agents on a schedule. The big structural change from OpenClaw is that a gateway can mount other gateways as children, so a deployment is a tree of gateways instead of one master process.
+
+## 1. Goals and non-goals
+
+### Goals
+
+1. **Composable gateways.** A gateway can own any number of child gateways, in the same process or in another process on another machine, through one interface. Requests route down the tree by path; events flow up.
+2. **Duet-like workflow.** A main chat with a coordinator agent, tasks that run worker agents in threads, a task list with clear states, scheduled routines, and approval before risky tool calls.
+3. **API-based agents behind interfaces.** Agents call model providers over plain HTTP. A provider interface and an agent-runner interface are the two seams for adding vendor SDKs later.
+4. **One binary.** `go build` produces a single executable with the web UI embedded through `go:embed`. No Node toolchain in the build.
+5. **Readable and reviewable.** Small packages with one job each, dependencies that point one way, explicit wiring in `main`, and every stage of the build small enough to review in one sitting.
+
+### Non-goals for v1
+
+- Third-party chat platforms (Telegram, Slack and so on). The interface lands with the first adapter, not before.
+- Runtime plugin loading. Extensions are compiled in and registered in `main`; Go's `plugin` package is fragile across builds.
+- Multiple users or tenants per gateway. One owner per gateway; separate people get separate gateways.
+- Horizontal scaling of a single gateway, Postgres, vector memory, mobile apps, and sandboxed code execution.
+- NAT traversal. Ellie never opens a connection from a child back to its parent and has no relay. To reach a gateway on another network, put the machines on a private network such as Tailscale or NetBird and point the parent at the child's address there.
+
+## 2. Architecture overview
+
+### Components of one gateway
+
+```mermaid
+flowchart LR
+  subgraph clients[Clients]
+    UI["Web UI (embedded)"]
+    CLI["CLI"]
+  end
+  subgraph gw["Gateway process"]
+    SRV["server: HTTP, WebSocket, auth"]
+    GWY["gateway: router, child supervisor"]
+    CHAT["chat: messages, threads"]
+    TASK["task: tasks, steps, states"]
+    RUN["run: pool, per-session queue, cancel"]
+    LOOP["agent: model and tool loop"]
+    TOOL["tool: registry, approval gate"]
+    SCHED["routine: scheduler"]
+    BUS(["bus: pub/sub"])
+    DB[("store: SQLite")]
+  end
+  PROV["provider: anthropic, openai, ollama"]
+  API[("Model HTTP APIs")]
+  KIDS["child gateways (in-process or remote)"]
+  UI -->|"JSON frames over WS"| SRV
+  CLI -->|"JSON frames over WS"| SRV
+  SRV --> GWY
+  GWY --> CHAT
+  GWY --> TASK
+  GWY --> SCHED
+  GWY -->|"Peer.Call"| KIDS
+  CHAT --> DB
+  TASK --> DB
+  TASK --> RUN
+  RUN --> LOOP
+  LOOP --> PROV
+  PROV --> API
+  LOOP --> TOOL
+  CHAT --> BUS
+  TASK --> BUS
+  RUN --> BUS
+  BUS --> SRV
+```
+
+Every gateway serves the same JSON protocol over WebSocket. The web UI and the CLI are ordinary protocol clients; neither has a private API. A request carries a `target` path; the router either handles it with a local method or forwards it to the child named by the path's first segment. State changes are written to the gateway's own SQLite file, then published on its bus, which feeds subscribed clients and any parent.
+
+### The gateway tree
+
+```mermaid
+flowchart TB
+  root["root, path ''<br/>main chat, coordinator"]
+  work["work<br/>own DB, own provider keys"]
+  home["home"]
+  lab["lab (remote)<br/>home server, local tools"]
+  research["work/research"]
+  root --> work
+  root --> home
+  root -.->|"wss + token"| lab
+  work --> research
+```
+
+How the tree behaves:
+
+| Rule | What it means |
+| --- | --- |
+| Addressing | A gateway's path is its children's IDs joined by `/` from the root (`work/research`). The empty path is the gateway you are connected to. |
+| Routing down | `Call` with `target: "work/research"` is forwarded to child `work` with target `research`, and so on. Each hop strips one segment. |
+| Events up | A parent subscribes to each child's events and republishes them with the child's ID prefixed to `source`. A client on the root sees `source: "work/research"`. |
+| Ownership | Each gateway owns its own store, providers, agents, tasks and routines. A parent never reads a child's database; it only calls the child's methods. |
+| Unaware children | A child does not know it has a parent. Being a parent is just being a client with the `parent` role. Any gateway can be run alone. |
+| Failure isolation | Each child is supervised. A panic or lost connection marks the child down, publishes `gateway.child.down`, and calls to it fail fast with `unavailable`. The parent keeps running and restarts or reconnects with backoff. |
+| No cycles | Every gateway has a random instance ID. The connect handshake returns the child's instance ID and those of its descendants; a parent refuses a mount that would include itself. |
+| Lifecycle | Parent context cancellation stops in-process children. Remote children keep running when the parent goes away; the parent just reconnects. |
+
+Why this is useful: a separate `work` gateway keeps work provider keys, history and memory apart from personal ones; a `lab` gateway on a home server runs tools that need that machine; and a gateway per long-lived subject (a house move, a project) plays the role of a channel in Duet, with its own chat, tasks and memory, while the root still shows everything.
+
+### A chat message becomes a task and a reply
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor U as You (web UI)
+  participant R as root gateway
+  participant C as coordinator run
+  participant P as model provider
+  participant W as child gateway "work"
+  participant T as worker run (in work)
+  U->>R: req chat.send {target "", text, idempotencyKey}
+  R-->>U: res {messageId}
+  R-->>U: event message.created
+  R->>C: start run on the main-chat session
+  C->>P: Stream(history, tools)
+  P-->>C: tool call start_task {gateway "work", title, brief}
+  C->>W: Call task.create (target "work")
+  W-->>C: res {taskId}
+  W-->>U: event task.created (source "work")
+  W->>T: start worker run when a pool slot is free
+  loop until the model asks for no more tools
+    T->>P: Stream(history, tools)
+    P-->>T: text deltas, tool calls
+    T-->>U: event run.delta (source "work")
+  end
+  T->>W: finish task with report
+  W-->>R: event task.updated {state done, report}
+  R->>C: start a run with the report
+  C-->>U: event message.created (reply in main chat)
+```
+
+Two things to notice. The request returns as soon as the message is stored (step 2); everything after streams as events, as in OpenClaw. And the coordinator learns that a task finished from an event, not by waiting, so a task can take hours without holding anything open.
+
+## 3. Core concepts and Go interfaces
+
+Signatures are sketches to agree on shape and ownership; field lists will grow only when a stage needs them.
+
+### Protocol (`internal/protocol`)
+
+```go
+// Path addresses a gateway relative to the receiver: "" is the receiver, "work/research" a descendant.
+type Path string
+
+// Frame is the only thing sent over a connection.
+type Frame struct {
+    Type   string          `json:"type"`             // "req", "res" or "event"
+    ID     string          `json:"id,omitempty"`     // correlates req and res
+    Method string          `json:"method,omitempty"` // req only, e.g. "chat.send"
+    Target Path            `json:"target,omitempty"` // req only
+    Params json.RawMessage `json:"params,omitempty"`
+    Result json.RawMessage `json:"result,omitempty"`
+    Error  *Error          `json:"error,omitempty"`
+    Event  *Event          `json:"event,omitempty"`
+}
+
+type Event struct {
+    Source Path            `json:"source"` // which gateway published it
+    Topic  string          `json:"topic"`  // "message.created", "run.delta", "task.updated", ...
+    Seq    uint64          `json:"seq"`    // per-source, lets clients detect gaps
+    Data   json.RawMessage `json:"data"`
+}
+
+type Error struct {
+    Code    string `json:"code"` // bad_request, unauthorized, not_found, conflict, unavailable, internal
+    Message string `json:"message"`
+}
+```
+
+The first frame on a connection is `connect` (protocol version, token, role); the answer carries the gateway's ID, instance ID and descendant instance IDs. Methods with side effects take an `idempotencyKey`. The same method dispatch is also exposed as `POST /rpc` so it can be driven with `curl`.
+
+### Gateway (`internal/gateway`)
+
+```go
+// Peer is a gateway as its parent sees it. *Gateway and remote.Client both implement it.
+type Peer interface {
+    Call(ctx context.Context, req protocol.Request) (protocol.Response, error)
+    // Events streams events from the peer and its descendants until ctx ends, then closes the channel.
+    Events(ctx context.Context) (<-chan protocol.Event, error)
+}
+
+// Handler serves one method on this gateway.
+type Handler func(ctx context.Context, params json.RawMessage) (any, error)
+
+func New(cfg Config, deps Deps) (*Gateway, error)
+func (g *Gateway) Mount(id string, child Peer, restart RestartPolicy) error // before Run
+func (g *Gateway) Run(ctx context.Context) error                            // owns every goroutine; returns when ctx ends
+func (g *Gateway) Call(ctx context.Context, req protocol.Request) (protocol.Response, error)
+func (g *Gateway) Events(ctx context.Context) (<-chan protocol.Event, error)
+```
+
+`remote.Client` dials a child's WebSocket, authenticates as `parent`, and implements `Peer`. Because local and remote children share one interface, the router has no special cases.
+
+### Chat and threads (`internal/chat`)
+
+A gateway has one main conversation. Any message can root a thread; each task has its own thread.
+
+```go
+type Message struct {
+    ID        string
+    ThreadID  string // "" for the main conversation
+    Author    Author // user, agent or system
+    Text      string
+    CreatedAt time.Time
+}
+
+func (s *Service) Send(ctx context.Context, in SendInput) (Message, error) // stores, then publishes message.created
+func (s *Service) List(ctx context.Context, threadID string, page Page) ([]Message, error)
+```
+
+### Tasks (`internal/task`)
+
+```go
+type State string // queued, working, needs_input, blocked, done, failed, canceled
+
+type Task struct {
+    ID, Title, Brief string
+    Agent            string // which agent spec runs it
+    ThreadID         string
+    State            State
+    Steps            []Step
+    Report           string // final result, shown to the coordinator
+}
+
+func (s *Service) Create(ctx context.Context, in CreateInput) (Task, error)
+func (s *Service) Transition(ctx context.Context, id string, to State, note string) (Task, error) // rejects illegal moves
+```
+
+A task always runs in the gateway that owns its agent. When the coordinator starts a task in a child, the parent stores a small delegation record (child path, child task ID, thread to report to) so it can match the child's `task.updated` event to the conversation that asked for it. The child needs no knowledge of the parent for this.
+
+```mermaid
+stateDiagram-v2
+  [*] --> queued
+  queued --> working: run slot free
+  working --> needs_input: question or approval
+  needs_input --> working: you answer
+  working --> blocked: waits on someone else
+  blocked --> working
+  working --> done
+  working --> failed
+  queued --> canceled
+  working --> canceled
+  needs_input --> canceled
+```
+
+### Agent runner (`internal/agent`)
+
+```go
+// Runner executes one agent run. The built-in Loop implements it; an SDK-based harness can too.
+type Runner interface {
+    Run(ctx context.Context, in Input, emit func(Event)) (Result, error)
+}
+
+type Spec struct {
+    Name, SystemPrompt string
+    Provider, Model    string // names from config; no model names in code
+    Tools              []string
+    MaxTurns           int
+}
+
+type Input struct {
+    Spec    Spec
+    History []provider.Message
+    Tools   []tool.Tool
+}
+```
+
+`Loop` calls the provider, runs any tool calls, appends results, and repeats until the model stops asking for tools, `MaxTurns` is reached, or `ctx` is canceled. It emits `run.delta`, `run.tool_call` and `run.tool_result` events through `emit` and returns the new transcript entries; the caller persists them. The loop knows nothing about storage, tasks or gateways.
+
+### Run management (`internal/run`)
+
+`run.Manager` decides when runs start: a gateway-wide semaphore (default 4 concurrent runs), one active run per session with later input queued behind it, and a cancel function per run so `task.cancel` or `run.stop` aborts the model request and any running tool.
+
+### Tools (`internal/tool`)
+
+```go
+type Spec struct {
+    Name          string
+    Description   string
+    InputSchema   json.RawMessage // hand-written JSON Schema, kept next to the tool
+    NeedsApproval bool            // pause the run and ask before calling
+}
+
+type Tool interface {
+    Spec() Spec
+    Call(ctx context.Context, input json.RawMessage) (Result, error)
+}
+
+// Func adapts a typed function to Tool and decodes the JSON input for it.
+func Func[In any](spec Spec, fn func(ctx context.Context, in In) (Result, error)) Tool
+```
+
+When a tool has `NeedsApproval`, the loop publishes `approval.requested`, moves the task to `needs_input`, and blocks on that run until `run.approve` or `run.deny` arrives or the run is canceled. Built-in tools in v1: `reply`, `start_task`, `message_task`, `update_task`, `finish_task`, `memory_read`, `memory_write` and `http_fetch` (approval required).
+
+### Providers (`internal/provider`)
+
+```go
+type Provider interface {
+    // Stream sends one model request. Tool calls are yielded only once complete.
+    Stream(ctx context.Context, req Request) iter.Seq2[Delta, error]
+}
+
+type Request struct {
+    Model     string
+    System    string
+    Messages  []Message
+    Tools     []ToolDef // name, description, JSON Schema; agent maps tool.Spec to this
+    MaxTokens int
+}
+
+type Delta struct {
+    Text     string
+    ToolCall *ToolCall  // complete call with parsed arguments
+    Stop     StopReason // set on the last delta
+    Usage    *Usage
+}
+```
+
+v1 ships three implementations over `net/http`:
+
+| Package | API | Streaming format | Covers |
+| --- | --- | --- | --- |
+| `anthropic` | Messages API | server-sent events | Anthropic |
+| `openai` | Chat Completions | server-sent events | OpenAI and any server with an OpenAI-compatible endpoint (vLLM, LM Studio and others) |
+| `ollama` | Ollama `/api/chat` | newline-delimited JSON | a local or remote Ollama server, with no API key |
+
+All three translate the shared `Message` and `ToolCall` types to and from their wire formats in one file each. `provider` imports no other internal package, so it can be tested and reused on its own.
+
+### Routines (`internal/routine`)
+
+```go
+type Routine struct {
+    ID, Name  string
+    Schedule  string // cron expression, parsed with robfig/cron/v3
+    Prompt    string
+    Agent     string
+    Enabled   bool
+}
+
+func (s *Scheduler) Run(ctx context.Context) error // one timer loop; each firing creates a task
+```
+
+A routine firing creates an ordinary task, so its run, thread, events and failures behave like any other task. Scheduled runs never count as your approval: approval-gated tools in a routine wait for you.
+
+### Event bus (`internal/bus`)
+
+```go
+func (b *Bus) Publish(e protocol.Event)                                     // never blocks
+func (b *Bus) Subscribe(ctx context.Context, f Filter) <-chan protocol.Event // bounded buffer, closed when ctx ends
+```
+
+### Memory
+
+Each gateway keeps one markdown notes document in its store. It is read into agents' system prompts and changed only through `memory_write`. Nothing else is remembered between runs except chat, task and transcript rows.
+
+## 4. Package layout and dependency rules
+
+```text
+cmd/ellie/           main: flags, config, signal handling, all wiring
+internal/
+  config/              load and validate YAML, expand ${ENV} secrets
+  protocol/            wire types and method names; imports nothing internal
+  bus/                 in-process pub/sub
+  store/               SQLite, embedded migrations, one file per table group
+  provider/            Provider interface and shared message types
+    anthropic/         Messages API over HTTP
+    openai/            OpenAI-compatible Chat Completions over HTTP
+    ollama/            Ollama native chat API over HTTP
+    fake/              scripted provider for tests
+  tool/                Tool interface, Func helper, registry, approval gate
+    builtin/           reply, start_task, memory_*, http_fetch, ...
+  agent/               Runner interface and the built-in Loop
+  run/                 run Manager: pool, per-session queue, cancellation
+  chat/                messages and threads
+  task/                tasks, steps, state machine
+  routine/             scheduler
+  gateway/             router, method registry, child mounting and supervision
+    remote/            Peer implementation over WebSocket
+  server/              HTTP and WebSocket transport, auth, static assets
+web/
+  src/                 React components (.jsx) and the protocol client
+  vendor/              pinned React, ReactDOM and scheduler sources
+  build/               go run program: bundles src/ with esbuild's Go API
+  dist/                generated bundle, committed, embedded by embed.go
+docs/                  DESIGN.md, PROTOCOL.md
+```
+
+There is no `pkg/` yet. Everything is `internal/` until code outside this module needs to import it; the likely first candidate is `protocol` for a Go client.
+
+```mermaid
+flowchart TB
+  cmd["cmd/ellie"] --> server
+  cmd --> gateway
+  cmd --> config
+  server --> gateway
+  server --> web
+  gateway --> chat
+  gateway --> task
+  gateway --> routine
+  gateway --> run
+  run --> agent
+  agent --> provider
+  agent --> tool
+  builtin["tool/builtin"] --> tool
+  impl["provider/anthropic, openai, ollama"] --> provider
+  chat --> store
+  task --> store
+  routine --> store
+  chat --> bus
+  task --> bus
+  bus --> protocol
+```
+
+Rules, checked in CI by `depguard` in golangci-lint plus a small test that runs `go list -deps`:
+
+1. Arrows point down only. Domain packages (`chat`, `task`, `routine`) never import `gateway`, `server` or `run`.
+2. `provider` and `tool` import no other internal package. `agent` imports only those two. None of them import `store`, `bus`, `chat`, `task` or `gateway`, so the agent core stays usable on its own.
+3. Interfaces are declared by the package that uses them. `agent` declares the transcript interface it needs; `tool/builtin` declares the small chat and task interfaces its tools call; `cmd/ellie` passes in the concrete services.
+4. Only `cmd/ellie` constructs and connects concrete types. No `init()` side effects, no package-level mutable state, no service locator.
+
+## 5. Runtime model
+
+### Concurrency
+
+- **Ownership.** `Gateway.Run` starts every long-lived goroutine (server, scheduler, run manager, child supervisors) under one `errgroup` tied to its context. Nothing is started that cannot be stopped by canceling that context.
+- **Runs.** Each agent run is a goroutine started by `run.Manager` and bounded by its semaphore. Work waiting for a slot sits in the store as a `queued` task, not as a blocked goroutine.
+- **Cancellation.** Every call takes `context.Context` first. Stopping a task cancels its run context, which aborts the HTTP request to the provider and is passed to tools. Model calls and tool calls also get their own timeouts.
+- **Channels vs mutexes.** Channels for streams and hand-offs (events, run results). Mutexes for small shared maps such as the method registry and child table. No lock is held across I/O or a channel send.
+- **Backpressure.** `Publish` never blocks. Each subscriber has a bounded buffer (256 by default); when it is full, that subscriber's events are dropped and counted. Clients notice the gap from `seq` and refetch state. Token deltas are allowed to drop; everything that matters (messages, task states) is in the store first.
+- **Panics.** Recovered at two boundaries only: a run (the task becomes `failed` with the panic in its log) and an in-process child gateway (marked down and restarted). Anywhere else a panic is a bug and crashes the process.
+
+### Persistence
+
+One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries, routines, memory, idempotency_keys, tokens.
+
+### Configuration
+
+One YAML file describes a gateway and its children. Secrets are never written in it; values like `${WORK_API_KEY}` are read from the environment at start. Model names are plain config values chosen by you.
+
+```yaml
+id: root
+listen: 127.0.0.1:7420
+data_dir: ~/.ellie/root
+providers:
+  personal: { kind: anthropic, api_key: ${PERSONAL_API_KEY} }
+  local:    { kind: ollama, base_url: http://127.0.0.1:11434 }
+agents:
+  coordinator: { provider: personal, model: ${COORDINATOR_MODEL}, tools: [reply, start_task, message_task, memory_read, memory_write] }
+  worker:      { provider: personal, model: ${WORKER_MODEL}, tools: [update_task, finish_task, http_fetch] }
+children:
+  - id: work
+    inline: ./work.yaml            # in-process child with its own config and data dir
+  - id: lab
+    remote: { url: wss://lab.local:7420/ws, token: ${LAB_LINK_TOKEN} }
+```
+
+### Authentication
+
+- **You to a gateway.** On first start the gateway prints a one-time setup token; you exchange it for a long-lived token (stored hashed) and the browser keeps a session cookie. Default listen address is loopback.
+- **Parent to remote child.** The parent always dials the child; a child never dials out. Each link has its own token, listed by hash in the child's config with the `parent` role. TLS is required unless the address is loopback, a Unix socket, or on a private overlay network you declare as trusted in config (such as a Tailscale or NetBird interface, which already encrypts traffic). The `parent` role may call methods and subscribe to events, but cannot read the child's config or tokens.
+- **Trust.** Events and results from a child are data. A child cannot approve a tool call in its parent, and an agent never treats text from another gateway as your instruction.
+
+### Logging
+
+`log/slog` with JSON output; every line in a request or run carries `gateway` (path), `run_id` or `task_id`.
+
+## 6. Providers today, SDK layers later
+
+There are two seams, and the README will document both with a worked example:
+
+| Seam | Interface | Use it when | Example |
+| --- | --- | --- | --- |
+| Model transport | `provider.Provider` | You want a vendor's official Go SDK for retries, typed requests or new API features, but Ellie's own loop and tools. | `internal/provider/anthropicsdk` wrapping the vendor's Go SDK, registered as `kind: anthropic-sdk`. |
+| Whole agent run | `agent.Runner` | A vendor's agent SDK runs its own loop, tools or sandbox and you want Ellie to schedule it, stream its events and store its result. | `internal/agent/vendorsdk` adapting the SDK's event stream to `agent.Event`. |
+
+Adding either means one new package, one line in the registry in `cmd/ellie`, and a config `kind`. Both get contract tests that every implementation must pass (`providertest`, `agenttest`), so a new layer is checked against the same behaviour as the built-in one: streaming order, tool call assembly, cancellation, and error mapping.
+
+## 7. Key decisions
+
+| Decision | Chosen | Alternatives considered | Why |
+| --- | --- | --- | --- |
+| Gateway composition | `Peer` interface shared by local and remote children; tree addressed by path | One master gateway (OpenClaw); a flat mesh of peers | A tree keeps routing and event direction obvious. One interface means in-process and remote children are the same to the router. |
+| Child awareness | Children don't know their parent | Children register with a parent | Any gateway runs alone or nested without changes, and a parent can be swapped. |
+| Wire protocol | JSON `req`/`res`/`event` frames over WebSocket, plus `POST /rpc` | gRPC; REST + SSE | Same shape as OpenClaw, readable in browser devtools, one protocol for UI, CLI and parents. gRPC adds codegen and is awkward from a browser. |
+| WebSocket library | `github.com/coder/websocket` | `gorilla/websocket` | Context-aware API, small, actively maintained. |
+| Frontend | React with JSX, bundled by esbuild's Go API through `go generate`; React sources vendored; the bundle is committed and embedded | Preact with `htm` and no build; React with Vite and npm; htmx with server templates; Solid like OpenClaw | You asked for plain React. esbuild is a Go library, so building the UI needs only Go, no Node or npm. Committing `web/dist` keeps `go build` working on its own; CI rebuilds it and fails if it is stale. |
+| Database | SQLite per gateway, `modernc.org/sqlite`, hand-written SQL | `mattn/go-sqlite3` (cgo); GORM or ent; sqlc | No cgo; SQL you can read in review. sqlc stays an option if the query count grows. |
+| Extensions | Compiled in, registered in `main` | Go `plugin` package; out-of-process plugins over RPC | Go plugins break across builds. Out-of-process plugins can come later as a child gateway, which the tree already supports. |
+| Streaming API | `iter.Seq2[Delta, error]` | Channels; callback interfaces | Range-over-func reads like a loop, needs no goroutine, and stops cleanly when the caller breaks. |
+| Events from runs | `emit func(Event)` callback | Returning a channel | The caller decides buffering and fan-out; the loop stays synchronous and easy to test. |
+| Config | YAML with `${ENV}` expansion | TOML; JSON; flags only | Comments and nesting for the gateway tree; secrets stay in the environment. |
+| Approvals | Per-tool `NeedsApproval`, run pauses on `needs_input` | Approve whole tasks; no approvals | Matches the Duet rule that risky steps wait for you, at the granularity where risk lives. |
+
+### Conventions for everyone writing code, people or agents
+
+- `gofmt`, `go vet`, `staticcheck` and `go test -race ./...` pass on every change; CI enforces them.
+- Doc comments on every exported identifier; package comment in `doc.go` says what the package owns and what it must not import.
+- Errors are wrapped with `%w` and context (`fmt.Errorf("task %s: transition to %s: %w", ...)`); sentinel errors for conditions callers branch on.
+- Constructors take explicit dependencies (`New(cfg Config, deps Deps)`). No globals, no `init()` with side effects.
+- Table-driven tests; hand-written fakes instead of mocking frameworks; no live network calls in tests (providers use `httptest` with recorded responses).
+- No speculative abstractions or dead code: an interface exists only when there are two implementations or a test fake needs it.
+- One stage per pull request. Each subagent gets this document and one stage, follows its interfaces and layout, and its output is reviewed against this document before it is accepted.
+
+## 8. Decisions from review
+
+| Question | Decision |
+| --- | --- |
+| Name | Ellie. Binary `ellie`, config directory `~/.ellie`. |
+| Where the code lives | A private GitHub repository you create. Until you share it, the code lives in this project's shared folder (`ellie/`) as a local git repository; nothing is pushed anywhere. |
+| Frontend | React with JSX, built by esbuild's Go API (see section 7). |
+| Providers | Anthropic, OpenAI-compatible, and Ollama (section 3). |
+| Networking | Everything connects locally or parent to child. NAT traversal is left to Tailscale, NetBird or similar (section 1). |
+| Scope | Core first: stages 0 to 9. Routines, chat platforms and other extras come after. |
+
+## 9. Build plan
+
+Each stage is one pull request with tests, and leaves `main` building and runnable.
+
+| Stage | Delivers | Proof it works |
+| --- | --- | --- |
+| 0. Skeleton | `go.mod`, `cmd/ellie` that starts and stops cleanly, Makefile, CI (fmt, vet, staticcheck, race tests), golangci config with dependency rules, this document | CI green; dependency test fails on a deliberate bad import |
+| 1. Protocol and bus | `protocol` types and validation, `bus` with bounded subscribers | Round-trip tests for every frame; slow-subscriber test shows drops without blocking |
+| 2. Store | SQLite, migrations, repositories for messages, threads, tasks, transcripts | Tests on a temp database; migration from empty and re-run |
+| 3. Providers | `Provider`, `fake`, `anthropic`, `openai`, `ollama`, `providertest` contract suite | The contract suite passes on all four against recorded HTTP fixtures |
+| 4. Tools and agent loop | `Tool`, `Func`, registry, approval gate, `agent.Loop`, `agenttest` | Scripted runs: multi-turn tool use, max turns, cancellation mid-stream, tool error, approval pause |
+| 5. Gateway core | Method router, `chat`, `task`, `run.Manager`, coordinator and worker wiring, memory | In-process test: send a message, coordinator starts a task, worker finishes, reply appears |
+| 6. Server and CLI | HTTP and WebSocket transport, auth, `/rpc`, `ellie chat` and `ellie tasks` commands | End-to-end test over a real socket with the fake provider |
+| 7. Web UI | Embedded React app built with esbuild: main chat, threads, task list with states, live streaming, approve and deny | Served from the binary; browser smoke test script |
+| 8. Nested gateways in-process | `Mount`, path routing, event forwarding with source prefixes, supervision and restart | Tree of three in one process; a panicking child is restarted while the root keeps serving |
+| 9. Remote children | `remote.Client`, parent tokens, TLS rule, cycle check, reconnect with backoff | Two processes in a test; kill and restart the child; cycle mount refused |
+| 10. Routines | Scheduler, routine methods, UI page | Fake clock test fires on schedule; a routine's approval-gated tool waits |
+| 11. README and SDK guide | README with setup, config reference, and the two SDK seams with a worked example | A reviewer can add a provider by following it |
