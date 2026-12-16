@@ -23,6 +23,7 @@ import (
 	"ellie/internal/provider/anthropic"
 	"ellie/internal/provider/ollama"
 	"ellie/internal/provider/openai"
+	"ellie/internal/routine"
 	"ellie/internal/run"
 	"ellie/internal/server"
 	"ellie/internal/store"
@@ -218,6 +219,14 @@ func newGateway(cfg config.Config, st *store.Store, providers map[string]provide
 	if err != nil {
 		return nil, err
 	}
+	loc, err := cfg.Location()
+	if err != nil {
+		return nil, err
+	}
+	deps.Routines = routine.New(
+		routine.Config{Agents: deps.Dispatch.Workers(), Location: loc, Log: log},
+		st, b, gateway.RoutineTasks(deps.Dispatch, deps.Tasks),
+	)
 	return gateway.New(gateway.Config{ID: cfg.ID, Log: log}, deps)
 }
 

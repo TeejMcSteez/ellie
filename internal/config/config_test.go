@@ -116,6 +116,12 @@ children:
 			},
 		},
 		{
+			name: "unknown time zone",
+			yaml: valid + "time_zone: Mars/Olympus\n",
+			env:  fullEnv,
+			want: []string{`time_zone "Mars/Olympus"`},
+		},
+		{
 			name: "home needed for ~",
 			yaml: "id: root\n",
 			env:  env(nil),

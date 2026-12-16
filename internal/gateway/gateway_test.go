@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -16,9 +17,11 @@ import (
 	"ellie/internal/dispatch"
 	"ellie/internal/protocol"
 	"ellie/internal/provider/fake"
+	"ellie/internal/routine"
 	"ellie/internal/run"
 	"ellie/internal/store"
 	"ellie/internal/task"
+	"ellie/internal/tool"
 )
 
 // newTest returns a gateway over real services whose coordinator and worker
@@ -36,24 +39,45 @@ func newTest(t *testing.T, coordinator, worker []fake.Turn) (*Gateway, *store.St
 // newGateway is newTest for a gateway with any ID and its store at dbPath.
 // The caller closes the store.
 func newGateway(ctx context.Context, dbPath, id string, coordinator, worker []fake.Turn) (*Gateway, *store.Store, error) {
-	st, err := store.Open(ctx, dbPath)
+	return testGateway{dbPath: dbPath, id: id, coordinator: coordinator, worker: worker}.build(ctx)
+}
+
+// testGateway says how to build a gateway over real services for a test.
+type testGateway struct {
+	dbPath, id          string
+	coordinator, worker []fake.Turn   // the scripts the two agents play
+	tools               []tool.Tool   // tools the worker may use besides update_task
+	clock               routine.Clock // the routines' clock; nil means the system's
+}
+
+// build returns the gateway, not running, and its store, which the caller
+// closes.
+func (tg testGateway) build(ctx context.Context) (*Gateway, *store.Store, error) {
+	st, err := store.Open(ctx, tg.dbPath)
 	if err != nil {
 		return nil, nil, err
 	}
 	b := bus.New(0)
 	log := slog.New(slog.DiscardHandler)
 	deps := Deps{Bus: b, Chat: chat.New(st, b), Tasks: task.New(st, b), Runs: run.New(run.Config{Log: log}, b)}
+	workerTools := []string{"update_task"}
+	for _, t := range tg.tools {
+		workerTools = append(workerTools, t.Spec().Name)
+	}
 	deps.Dispatch, err = dispatch.New(dispatch.Config{
 		Coordinator: "coordinator",
 		Agents: map[string]dispatch.Agent{
-			"coordinator": {Runner: agent.Loop{Provider: fake.New(coordinator...)}, Tools: []string{"start_task"}},
-			"worker":      {Runner: agent.Loop{Provider: fake.New(worker...)}, Tools: []string{"update_task"}},
+			"coordinator": {Runner: agent.Loop{Provider: fake.New(tg.coordinator...)}, Tools: []string{"start_task"}},
+			"worker":      {Runner: agent.Loop{Provider: fake.New(tg.worker...)}, Tools: workerTools},
 		},
-		Log: log,
+		Tools: tg.tools,
+		Log:   log,
 	}, dispatch.Deps{Bus: b, Chat: deps.Chat, Tasks: deps.Tasks, Runs: deps.Runs, Memory: st})
 	if err == nil {
+		deps.Routines = routine.New(routine.Config{Agents: deps.Dispatch.Workers(), Clock: tg.clock, Log: log},
+			st, b, RoutineTasks(deps.Dispatch, deps.Tasks))
 		var g *Gateway
-		if g, err = New(Config{ID: id, Log: log}, deps); err == nil {
+		if g, err = New(Config{ID: tg.id, Log: log}, deps); err == nil {
 			return g, st, nil
 		}
 	}
@@ -206,8 +230,8 @@ func TestSmallMethods(t *testing.T) {
 
 	var info InfoResult
 	call(t, g, MethodInfo, nil, &info)
-	if info.ID != "root" || len(info.Methods) != 13 {
-		t.Errorf("gateway.info = %+v, want root and 13 methods", info)
+	if info.ID != "root" || len(info.Methods) != 18 || fmt.Sprint(info.Agents) != "[worker]" {
+		t.Errorf("gateway.info = %+v, want root, 18 methods and the worker", info)
 	}
 
 	call(t, g, MethodMemorySet, MemoryParams{Text: "Prefers aisle seats."}, nil)

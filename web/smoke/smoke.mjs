@@ -81,6 +81,7 @@ try {
   const dom = new JSDOM(html, { url: base + "/", cookieJar: jar, runScripts: "outside-only", pretendToBeVisual: true });
   const w = dom.window;
   w.Element.prototype.scrollIntoView = () => {};
+  w.confirm = () => true;
   w.fetch = async (path, opts = {}) => {
     const headers = { ...opts.headers, Origin: base, Cookie: jar.getCookieStringSync(base) };
     const res = await fetch(new URL(path, base), { ...opts, headers });
@@ -126,6 +127,28 @@ try {
   await until(() => $(".steps li.done"), "the task page shows the finished step");
   check($(".transcript"), "the task page lists what the agent did");
   check(!$(".task header button"), "a finished task offers no cancel button");
+
+  w.location.hash = "#/routines";
+  await until(() => $(".routines .empty"), "the routines page opens, empty");
+  [...doc.querySelectorAll(".routines header button")].find((b) => b.textContent === "New routine").click();
+  await until(() => $(".routine-form"), "New routine opens the form");
+  const field = (label) => [...doc.querySelectorAll(".routine-form label")].find((l) => l.textContent.startsWith(label)).querySelector("input, textarea");
+  type(field("Name"), "Inbox sweep");
+  type(field("Schedule"), "every morning");
+  type(field("Prompt"), "Sort the inbox.");
+  $(".routine-form").requestSubmit();
+  await until(() => $(".routine-form .error")?.textContent.includes("schedule"), "a bad schedule shows the gateway's error");
+  type(field("Schedule"), "0 8 * * 1-5");
+  $(".routine-form").requestSubmit();
+  await until(() => !$(".routine-form") && $(".routine .title")?.textContent === "Inbox sweep", "the new routine is listed");
+  check($(".routine .next")?.textContent.startsWith("Next: "), "the routine shows when it runs next");
+  [...doc.querySelectorAll(".routine button")].find((b) => b.textContent === "Run now").click();
+  await until(() => [...doc.querySelectorAll(".tasks .title")].some((e) => e.textContent === "Inbox sweep"), "Run now starts a task in the list");
+  await until(() => $(".routine a")?.textContent === "Last task", "the routine links its last task");
+  $(".routine input[type=checkbox]").click();
+  await until(() => $(".routine .next")?.textContent === "Off", "turning a routine off shows it off");
+  [...doc.querySelectorAll(".routine button")].find((b) => b.textContent === "Delete").click();
+  await until(() => $(".routines .empty"), "deleting the routine empties the page");
 
   w.location.hash = "#/";
   await until(() => $(".composer"), "back to the main chat");

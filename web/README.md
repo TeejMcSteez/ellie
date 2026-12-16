@@ -4,7 +4,7 @@ The browser UI that `ellie serve` embeds and serves at `/`.
 
 - `src/` holds the app: `main.jsx` starts it, `App.jsx` handles sign-in and
   the layout, and there is one file per view (`Chat.jsx`, `TaskList.jsx`,
-  `TaskView.jsx`, `Approvals.jsx`, `SignIn.jsx`). `client.js` speaks the
+  `TaskView.jsx`, `Approvals.jsx`, `Routines.jsx`, `SignIn.jsx`). `client.js` speaks the
   gateway's protocol over one WebSocket, and `hooks.js` has the few hooks the
   views share. Styles are in `style.css`.
 - `third_party/` holds React. See below.
@@ -15,7 +15,8 @@ The browser UI that `ellie serve` embeds and serves at `/`.
 - `smoke/` is an optional end-to-end check, run with `make smoke`.
 
 The app shows the main chat, the task list, each task's page with its thread
-and what its agent did, and tool calls waiting for approval. Replies stream in
+and what its agent did, the routines page, and tool calls waiting for
+approval. Replies stream in
 as they are written. A call is never resent after the connection drops; the
 app reloads what it shows once it reconnects.
 

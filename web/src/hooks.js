@@ -66,7 +66,8 @@ export function useLoad(load, deps) {
 }
 
 // useRoute returns the page named by the URL's fragment: {page: "chat"} for
-// "#/" or {page: "task", id} for "#/tasks/<id>".
+// "#/", {page: "routines"} for "#/routines" or {page: "task", id} for
+// "#/tasks/<id>".
 export function useRoute() {
   const [hash, setHash] = useState(location.hash);
   useEffect(() => {
@@ -74,6 +75,7 @@ export function useRoute() {
     addEventListener("hashchange", update);
     return () => removeEventListener("hashchange", update);
   }, []);
+  if (hash === "#/routines") return { page: "routines" };
   const m = hash.match(/^#\/tasks\/([^/]+)$/);
   return m ? { page: "task", id: decodeURIComponent(m[1]) } : { page: "chat" };
 }

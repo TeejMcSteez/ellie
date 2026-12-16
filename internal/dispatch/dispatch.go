@@ -163,6 +163,11 @@ func (d *Dispatcher) Send(ctx context.Context, text string) (chat.Message, error
 	return m, d.submit(d.coordinatorJob())
 }
 
+// Workers returns the names of the agents that run tasks, sorted.
+func (d *Dispatcher) Workers() []string {
+	return slices.Clone(d.workers)
+}
+
 // StartTask creates a task with its own thread for the named worker and
 // queues its run.
 func (d *Dispatcher) StartTask(ctx context.Context, title, brief, agentName string) (task.Task, error) {

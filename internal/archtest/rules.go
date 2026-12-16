@@ -42,6 +42,8 @@ var ModuleRules = Rules{
 	"internal/task":    {"internal/bus", "internal/protocol", "internal/store"},
 	"internal/routine": {"internal/bus", "internal/protocol", "internal/store"},
 
+	"internal/routine/routinetest": {},
+
 	// dispatch is the one package that joins conversations and tasks to runs.
 	"internal/dispatch": {
 		"internal/agent", "internal/bus", "internal/chat", "internal/protocol", "internal/provider",

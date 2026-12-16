@@ -25,6 +25,7 @@ import (
 	"ellie/internal/chat"
 	"ellie/internal/dispatch"
 	"ellie/internal/protocol"
+	"ellie/internal/routine"
 	"ellie/internal/run"
 	"ellie/internal/task"
 )
@@ -50,6 +51,7 @@ type Deps struct {
 	Tasks    *task.Service
 	Runs     *run.Manager
 	Dispatch *dispatch.Dispatcher
+	Routines *routine.Service
 }
 
 // Gateway routes requests to its methods and streams its events.
@@ -106,10 +108,10 @@ func (g *Gateway) Instances() []string {
 	return out
 }
 
-// Run recovers the tasks a previous process left behind, then runs agents
-// and the mounted children until ctx ends. It returns once every run and
-// every child has stopped. A child that fails is replaced; it never stops
-// this gateway.
+// Run recovers the tasks a previous process left behind, then runs agents,
+// routines and the mounted children until ctx ends. It returns once every
+// run, the routine scheduler and every child have stopped. A child that fails
+// is replaced; it never stops this gateway.
 func (g *Gateway) Run(ctx context.Context) error {
 	if err := g.deps.Dispatch.Recover(ctx); err != nil {
 		if ctx.Err() != nil {
@@ -117,11 +119,12 @@ func (g *Gateway) Run(ctx context.Context) error {
 		}
 		return fmt.Errorf("gateway %s: recover tasks: %w", g.id, err)
 	}
-	var children sync.WaitGroup
-	defer children.Wait()
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for _, c := range g.children {
-		children.Go(func() { g.supervise(ctx, c) })
+		wg.Go(func() { g.supervise(ctx, c) })
 	}
+	wg.Go(func() { g.deps.Routines.Run(ctx) })
 	return g.deps.Runs.Run(ctx)
 }
 

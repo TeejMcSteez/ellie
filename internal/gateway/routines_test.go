@@ -1,0 +1,130 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"ellie/internal/protocol"
+	"ellie/internal/provider/fake"
+	"ellie/internal/routine"
+	"ellie/internal/routine/routinetest"
+	"ellie/internal/task"
+	"ellie/internal/tool"
+)
+
+// TestRoutineWaitsForApproval is stage 10's proof: a routine fires on its
+// schedule into an ordinary task, and a tool that needs approval still waits
+// for the person, since a schedule never counts as their yes.
+func TestRoutineWaitsForApproval(t *testing.T) {
+	sent := make(chan struct{}, 1)
+	guarded := tool.Func(tool.Spec{Name: "send_email", InputSchema: json.RawMessage(`{"type":"object"}`), NeedsApproval: true},
+		func(context.Context, struct{}) (tool.Result, error) {
+			sent <- struct{}{}
+			return tool.Result{Content: "sent"}, nil
+		})
+	clock := routinetest.NewClock(time.Date(2026, 1, 5, 7, 45, 0, 0, time.UTC))
+	g, _, err := testGateway{
+		dbPath:      filepath.Join(t.TempDir(), "ellie.db"),
+		id:          "root",
+		coordinator: []fake.Turn{fake.Text("Your morning summary went out.")},
+		worker:      []fake.Turn{fake.Call("w1", "send_email", `{}`), fake.Text("Sent the summary.")},
+		tools:       []tool.Tool{guarded},
+		clock:       clock,
+	}.build(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var r routine.Routine
+	call(t, g, MethodRoutineCreate, routine.Input{
+		Name: "Morning summary", Schedule: "0 8 * * *", Prompt: "Email me a summary.", Agent: "worker", Enabled: true,
+	}, &r)
+	if r.NextAt == nil || r.NextAt.Hour() != 8 {
+		t.Fatalf("routine.create = %+v, want it next at 8:00", r)
+	}
+	start(t, g)
+	clock.Advance(15 * time.Minute)
+
+	var pending RunPendingResult
+	waitUntil(t, "the routine's task to wait for approval", func() bool {
+		call(t, g, MethodRunPending, Empty{}, &pending)
+		return len(pending.Approvals) == 1
+	})
+	select {
+	case <-sent:
+		t.Fatal("the email went out without approval")
+	default:
+	}
+	var tasks TaskListResult
+	call(t, g, MethodTaskList, Empty{}, &tasks)
+	if len(tasks.Tasks) != 1 || tasks.Tasks[0].Title != "Morning summary" || tasks.Tasks[0].State != task.NeedsInput {
+		t.Fatalf("task.list = %+v, want the routine's task waiting on you", tasks.Tasks)
+	}
+	_, err = g.Call(t.Context(), protocol.Request{Method: MethodRoutineRun, Params: mustJSON(t, IDParams{ID: r.ID})})
+	if protocol.CodeOf(err) != protocol.CodeConflict {
+		t.Errorf("routine.run while its task waits: err = %v, want conflict", err)
+	}
+
+	call(t, g, MethodRunApprove, DecisionParams{CallID: pending.Approvals[0].CallID}, nil)
+	<-sent
+	waitUntil(t, "the routine's task to finish", func() bool {
+		var got TaskGetResult
+		call(t, g, MethodTaskGet, IDParams{ID: tasks.Tasks[0].ID}, &got)
+		return got.Task.State == task.Done
+	})
+
+	var list RoutineListResult
+	call(t, g, MethodRoutineList, Empty{}, &list)
+	if len(list.Routines) != 1 || list.Routines[0].LastTaskID != tasks.Tasks[0].ID {
+		t.Errorf("routine.list = %+v, want the routine with its last task", list.Routines)
+	}
+	call(t, g, MethodRoutineDelete, IDParams{ID: r.ID}, nil)
+	call(t, g, MethodRoutineList, Empty{}, &list)
+	if len(list.Routines) != 0 {
+		t.Errorf("routine.list after delete = %+v", list.Routines)
+	}
+}
+
+func TestRoutineUpdate(t *testing.T) {
+	g, _ := newTest(t, nil, nil)
+	var r routine.Routine
+	call(t, g, MethodRoutineCreate, routine.Input{
+		Name: "Sweep", Schedule: "@daily", Prompt: "Sort the inbox.", Agent: "worker", Enabled: true,
+	}, &r)
+	var off routine.Routine
+	call(t, g, MethodRoutineUpdate, RoutineUpdateParams{ID: r.ID, Input: routine.Input{
+		Name: "Sweep", Schedule: "@daily", Prompt: "Sort the inbox.", Agent: "worker",
+	}}, &off)
+	if off.ID != r.ID || off.Enabled || off.NextAt != nil {
+		t.Errorf("routine.update to disabled = %+v", off)
+	}
+	_, err := g.Call(t.Context(), protocol.Request{Method: MethodRoutineCreate,
+		Params: json.RawMessage(`{"name":"x","schedule":"@daily","prompt":"y","agent":"coordinator"}`)})
+	if protocol.CodeOf(err) != protocol.CodeBadRequest {
+		t.Errorf("routine for the coordinator: err = %v, want bad_request", err)
+	}
+}
+
+// waitUntil polls cond until it holds or ten seconds pass.
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func mustJSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}

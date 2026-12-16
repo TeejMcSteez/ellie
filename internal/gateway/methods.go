@@ -28,6 +28,12 @@ const (
 	MethodRunDeny    = "run.deny"
 	MethodMemoryGet  = "memory.get"
 	MethodMemorySet  = "memory.set"
+
+	MethodRoutineList   = "routine.list"
+	MethodRoutineCreate = "routine.create"
+	MethodRoutineUpdate = "routine.update"
+	MethodRoutineDelete = "routine.delete"
+	MethodRoutineRun    = "routine.run"
 )
 
 // Empty is the params or result of a method that has none.
@@ -36,6 +42,7 @@ type Empty struct{}
 // InfoResult describes a gateway.
 type InfoResult struct {
 	ID       string        `json:"id"`
+	Agents   []string      `json:"agents"` // those that run tasks and routines, sorted
 	Methods  []string      `json:"methods"`
 	Children []ChildStatus `json:"children"` // sorted by ID
 }
@@ -115,6 +122,12 @@ func (g *Gateway) methodTable() map[string]Handler {
 		MethodRunDeny:    handle(g.decide(false)),
 		MethodMemoryGet:  handle(g.memoryGet),
 		MethodMemorySet:  handle(g.memorySet),
+
+		MethodRoutineList:   handle(g.routineList),
+		MethodRoutineCreate: handle(g.routineCreate),
+		MethodRoutineUpdate: handle(g.routineUpdate),
+		MethodRoutineDelete: handle(g.routineDelete),
+		MethodRoutineRun:    handle(g.routineRun),
 	}
 }
 
@@ -123,7 +136,7 @@ func (g *Gateway) info(context.Context, Empty) (InfoResult, error) {
 	for _, id := range slices.Sorted(maps.Keys(g.children)) {
 		children = append(children, g.children[id].status())
 	}
-	return InfoResult{ID: g.id, Methods: g.Methods(), Children: children}, nil
+	return InfoResult{ID: g.id, Agents: nonNil(g.deps.Dispatch.Workers()), Methods: g.Methods(), Children: children}, nil
 }
 
 func (g *Gateway) chatSend(ctx context.Context, p ChatSendParams) (chat.Message, error) {

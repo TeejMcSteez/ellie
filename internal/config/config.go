@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -44,6 +45,7 @@ type Config struct {
 	TLS         *TLS                `yaml:"tls"`         // nil serves plain HTTP
 	DataDir     string              `yaml:"data_dir"`    // ~/.ellie/<id> if empty; relative to the file
 	Coordinator string              `yaml:"coordinator"` // DefaultCoordinator if empty
+	TimeZone    string              `yaml:"time_zone"`   // routines' zone, such as Europe/Paris; the machine's if empty
 	Providers   map[string]Provider `yaml:"providers"`
 	Agents      map[string]Agent    `yaml:"agents"`
 	Children    []Child             `yaml:"children"`
@@ -328,7 +330,23 @@ func (c Config) Validate() error {
 	if c.TLS != nil && (c.TLS.Cert == "" || c.TLS.Key == "") {
 		add("tls: cert and key are both required")
 	}
+	if _, err := c.Location(); err != nil {
+		add("%w", err)
+	}
 	return errors.Join(errs...)
+}
+
+// Location returns the time zone routines' schedules are read in: TimeZone,
+// or the machine's own zone if it is empty.
+func (c Config) Location() (*time.Location, error) {
+	if c.TimeZone == "" {
+		return time.Local, nil
+	}
+	loc, err := time.LoadLocation(c.TimeZone)
+	if err != nil {
+		return nil, fmt.Errorf("time_zone %q is not a zone name such as America/New_York", c.TimeZone)
+	}
+	return loc, nil
 }
 
 // validate checks the address and token, and that the link is encrypted

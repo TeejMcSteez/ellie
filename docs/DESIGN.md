@@ -211,7 +211,7 @@ func (g *Gateway) Events(ctx context.Context) (<-chan protocol.Event, error)
 
 `remote.Client` is one connection to a child's WebSocket: `Dial` signs in with a token the child issued and completes connect, `Call` sends a request and waits for its answer, and `Run` reads until the connection ends. It implements `Child`, and is never reconnected: when its `Run` returns, the parent's supervisor dials a new one with the usual backoff, so a remote child that restarts or drops off the network is down for a moment and then back. Calls waiting when the connection drops fail as `unavailable`, never resent. The package knows nothing about the network in between. Because local and remote children share one interface, the router has no special cases. An in-process child is a `*Gateway` with its store, which it closes when `Run` returns; `cmd/ellie` builds them from config. The parent subscribes to a new child's events before running it, so none are missed, and forwards them with `bus.Forward`, which keeps the child's `seq`. A request whose target names no child is `not_found`; one for a child that is down is `unavailable`. `gateway.info` lists the children and whether each is up. The `RestartPolicy` planned earlier was dropped in stage 8: a child is always restarted, and one that should stay down is left out of the config. The gateway does not tag its own log lines with its ID, because only the caller knows its path in the tree.
 
-The methods are listed in one table in `gateway/methods.go`, each with typed params and result: `gateway.info`, `chat.send`, `chat.list`, `thread.get`, `task.list`, `task.get` (with its transcript), `task.create`, `task.cancel`, `run.pending` (the tool calls waiting for a decision, so a page opened later still shows them), `run.approve`, `run.deny`, `memory.get` and `memory.set`. Params are decoded strictly, so an unknown field is a `bad_request` rather than silently ignored. `chat.send` posts to the main conversation only; replying inside a task's thread comes with `message_task`.
+The methods are listed in one table in `gateway/methods.go`, each with typed params and result: `gateway.info`, `chat.send`, `chat.list`, `thread.get`, `task.list`, `task.get` (with its transcript), `task.create`, `task.cancel`, `run.pending` (the tool calls waiting for a decision, so a page opened later still shows them), `run.approve`, `run.deny`, `memory.get`, `memory.set` and the five `routine.*` methods. `gateway.info` also names the agents that run tasks and routines, for forms that offer a choice. Params are decoded strictly, so an unknown field is a `bad_request` rather than silently ignored. `chat.send` posts to the main conversation only; replying inside a task's thread comes with `message_task`.
 
 ### Chat and threads (`internal/chat`)
 
@@ -409,17 +409,47 @@ All three translate the shared `Message` and `ToolCall` types to and from their 
 
 ```go
 type Routine struct {
-    ID, Name  string
-    Schedule  string // cron expression, parsed with robfig/cron/v3
-    Prompt    string
-    Agent     string
-    Enabled   bool
+    ID, Name   string
+    Schedule   string     // cron expression in the gateway's time zone
+    Prompt     string     // the brief of each task it starts
+    Agent      string     // a worker
+    Enabled    bool
+    NextAt     *time.Time // nil while disabled
+    LastTaskID string
 }
 
-func (s *Scheduler) Run(ctx context.Context) error // one timer loop; each firing creates a task
+// Tasks starts a routine's tasks. gateway.RoutineTasks fills it with dispatch.StartTask,
+// the same path task.create takes, and task.Service.Get.
+type Tasks interface {
+    Start(ctx context.Context, title, brief, agent string) (id string, err error)
+    Finished(ctx context.Context, id string) (bool, error) // a task that is gone counts as finished
+}
+
+type Clock interface { Now() time.Time; After(time.Duration) <-chan time.Time }
+
+func (s *Service) List(ctx context.Context) ([]Routine, error)
+func (s *Service) Create(ctx context.Context, in Input) (Routine, error)
+func (s *Service) Update(ctx context.Context, id string, in Input) (Routine, error)
+func (s *Service) Delete(ctx context.Context, id string) error
+func (s *Service) RunNow(ctx context.Context, id string) (Routine, error)
+func (s *Service) Run(ctx context.Context) // one timer loop until ctx ends
 ```
 
-A routine firing creates an ordinary task, so its run, thread, events and failures behave like any other task. Scheduled runs never count as your approval: approval-gated tools in a routine wait for you.
+Changes publish `routine.updated` with the routine and `routine.deleted` with its ID. A routine firing creates an ordinary task, named after the routine and briefed with its prompt, so its run, thread, events, report and failures behave like any other task. Scheduled runs never count as your approval: approval-gated tools in a routine wait for you.
+
+Routines live in each gateway's database and are managed at run time through `routine.list`, `routine.create`, `routine.update`, `routine.delete` and `routine.run` (run now), not in the config file, so they can be changed without a restart and a parent manages a child's routines the way it manages its tasks. The decisions:
+
+| Question | Decision | Why |
+| --- | --- | --- |
+| Schedule format | Standard five-field cron and the descriptors `@daily`, `@every 2h` and the like, parsed with `robfig/cron/v3`; Ellie runs its own timer | The format people already know; the library's own runner would be a second loop to stop and test. |
+| Time zone | One per gateway, `time_zone` in its config, the machine's zone if unset; a schedule may not name its own | One place to look; "8 AM" means the same thing on every routine of a gateway. The binary carries the zone database so this works on any OS. |
+| How often | No more than once a minute | A tighter loop spends model calls faster than anyone can read the results. |
+| Missed while stopped | Fires once when the gateway starts, not once per missed time | Five copies of the same morning summary help no one. |
+| Last task unfinished | That time is skipped; run now is refused as a conflict | Tasks waiting on you do not pile up behind each other. |
+| Changes | Any update, including turning it on, counts the schedule from that moment | Turning on a routine never fires it for a time it was off. |
+| Clock jumps | The loop wakes at least once a minute and at once on any change | A machine that slept or had its time set catches up within a minute. |
+
+Each routine stores `since`, the moment its schedule counts from: its creation, its last update, or its last firing or skipped firing. The next time is the schedule's first time after `since`, so the scheduler keeps no state of its own and a restart needs no recovery. A firing that cannot start its task (its agent was removed from the config, say) is logged and the schedule moves on. `routinetest.Clock` is the fake clock the tests move by hand.
 
 ### Event bus (`internal/bus`)
 
@@ -458,7 +488,8 @@ internal/
   dispatch/            who answers what: coordinator and worker runs, their history and reports
   chat/                messages and threads
   task/                tasks, steps, state machine
-  routine/             scheduler
+  routine/             routines: stored per gateway, fired as tasks by one timer loop
+    routinetest/       a clock tests move by hand
   gateway/             method table and router, child mounting and supervision
     remote/            Peer implementation over WebSocket
   server/              HTTP and WebSocket transport, sign-in tokens, serving the UI
@@ -519,7 +550,7 @@ Rules, checked by a test in `internal/archtest` that parses every package's impo
 
 ### Persistence
 
-One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries, memory and tokens so far; routines and delegations come with the stages that use them, each in a new migration. `store` returns its own plain row types and the errors `ErrNotFound` and `ErrConflict`; which task states exist and which moves are legal is decided in `task`, while `store` only refuses a move from a state the task is no longer in.
+One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries, memory, tokens and routines so far; delegations come with the stage that uses them, in a new migration. `store` returns its own plain row types and the errors `ErrNotFound` and `ErrConflict`; which task states exist and which moves are legal is decided in `task`, while `store` only refuses a move from a state the task is no longer in.
 
 ### Configuration
 
@@ -530,6 +561,7 @@ id: root
 listen: 127.0.0.1:7420             # the default; loopback only
 data_dir: ~/.ellie/root            # the default; a relative path is taken from this file's folder
 coordinator: coordinator           # the default; the agent that answers the main conversation
+time_zone: America/New_York        # routines' zone; the machine's if unset
 providers:
   personal: { kind: anthropic, api_key: "${PERSONAL_API_KEY}" }
   local:    { kind: ollama, base_url: http://127.0.0.1:11434 }
@@ -629,5 +661,5 @@ Each stage is one pull request with tests, and leaves `main` building and runnab
 | 7. Web UI | Embedded React app built with esbuild: main chat, threads, task list with states, live streaming, approve and deny | Served from the binary; browser smoke test script |
 | 8. Nested gateways in-process | `Mount`, path routing, event forwarding with source prefixes, supervision and restart | Tree of three in one process; a panicking child is restarted while the root keeps serving |
 | 9. Remote children | `remote.Client`, `login -print` tokens, TLS and the plaintext rule, cycle check and depth cap, reconnect with backoff | Two gateways over real sockets with HTTPS and a self-made certificate; stop and restart the child; a gateway mounted on itself refused |
-| 10. Routines | Scheduler, routine methods, UI page | Fake clock test fires on schedule; a routine's approval-gated tool waits |
+| 10. Routines | Scheduler, routine methods, `time_zone`, UI page | Fake clock tests fire on schedule, catch up once and skip while busy; a routine's approval-gated tool waits for a decision |
 | 11. README and SDK guide | README with setup, config reference, and the two SDK seams with a worked example | A reviewer can add a provider by following it |

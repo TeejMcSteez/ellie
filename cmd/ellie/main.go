@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+	_ "time/tzdata" // so time_zone works where the system has no zone database, as on Windows
 
 	"ellie/internal/chat"
 	"ellie/internal/config"

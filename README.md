@@ -2,8 +2,9 @@
 
 Ellie is a self-hosted personal agent harness written in Go. You talk to a
 coordinator agent in a main chat; it hands longer work to worker agents that
-run as tasks in their own threads. Gateways nest: any gateway can own child
-gateways, in the same process or on another machine.
+run as tasks in their own threads, and routines start them on a schedule.
+Gateways nest: any gateway can own child gateways, in the same process or on
+another machine.
 
 Ellie is being built in stages. The design, the decisions behind it and the
 build plan are in [docs/DESIGN.md](docs/DESIGN.md).
@@ -49,6 +50,25 @@ curl -H "Authorization: Bearer $TOKEN" -d '{"method":"task.list"}' http://127.0.
 ```
 
 The gateway listens on loopback only until you change `listen`.
+
+## Routines
+
+A routine starts a worker on a schedule, such as a summary of your inbox at
+8 AM on weekdays. Make one on the Routines page in the browser, or with
+`routine.create`:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7420/rpc -d '{"method":"routine.create","params":
+  {"name":"Inbox summary","schedule":"0 8 * * 1-5","prompt":"Summarize what came in overnight.","agent":"worker","enabled":true}}'
+```
+
+Each time it is due, it starts an ordinary task that shows in the task list
+and reports to the main chat. A tool that needs your approval still waits for
+you. Schedules are cron expressions, or `@daily` and `@every 2h`, read in the
+gateway's `time_zone` (for example `time_zone: Europe/Paris` in its config;
+the machine's zone if unset). A routine missed while the gateway was stopped
+runs once when it starts, and a routine whose last task is unfinished waits
+for its next time.
 
 ## Gateways on other machines
 

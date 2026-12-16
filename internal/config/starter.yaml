@@ -2,6 +2,7 @@ id: root
 # listen: 127.0.0.1:7420
 # data_dir: ~/.ellie/root
 # coordinator: coordinator
+# time_zone: America/New_York
 # tls:
 #   cert: cert.pem
 #   key: key.pem

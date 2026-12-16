@@ -6,6 +6,7 @@ import { ConnectionContext, scope, useConnection, useRoute, useStatus } from "./
 import { Approvals } from "./Approvals.jsx";
 import { MainChat } from "./Chat.jsx";
 import { GatewayPicker } from "./GatewayPicker.jsx";
+import { Routines } from "./Routines.jsx";
 import { SignIn } from "./SignIn.jsx";
 import { TaskList } from "./TaskList.jsx";
 import { TaskView } from "./TaskView.jsx";
@@ -60,15 +61,27 @@ function Layout() {
       <ConnectionContext value={scoped}>
         <nav key={path}>
           <a href="#/" className={route.page === "chat" ? "current" : ""}>Main chat</a>
+          <a href="#/routines" className={route.page === "routines" ? "current" : ""}>Routines</a>
           <TaskList currentID={route.page === "task" ? route.id : null} />
         </nav>
         <main key={path}>
           <Approvals />
-          {route.page === "task" ? <TaskView key={route.id} id={route.id} /> : <MainChat />}
+          <Page route={route} />
         </main>
       </ConnectionContext>
     </div>
   );
+}
+
+function Page({ route }) {
+  switch (route.page) {
+    case "task":
+      return <TaskView key={route.id} id={route.id} />;
+    case "routines":
+      return <Routines />;
+    default:
+      return <MainChat />;
+  }
 }
 
 const statusText = { open: "Connected", connecting: "Connecting…", offline: "Offline, retrying" };
