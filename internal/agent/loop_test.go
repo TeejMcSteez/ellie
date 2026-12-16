@@ -185,7 +185,7 @@ func TestLoopCancelWhileWaitingForApproval(t *testing.T) {
 			cancel() // the person never answers; the run is canceled instead
 		}
 	}
-	res, err := agent.Loop{Provider: p}.Run(ctx, agent.Input{Tools: []tool.Tool{guarded}, Approve: gate.Wait}, emit)
+	res, err := agent.Loop{Provider: p}.Run(ctx, agent.Input{Tools: []tool.Tool{guarded}, Approve: func(ctx context.Context, c provider.ToolCall) (bool, error) { return gate.Wait(ctx, c.ID) }}, emit)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run() error = %v, want context.Canceled", err)
 	}

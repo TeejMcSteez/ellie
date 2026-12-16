@@ -6,6 +6,7 @@ import (
 
 	"ellie/internal/chat"
 	"ellie/internal/protocol"
+	"ellie/internal/run"
 	"ellie/internal/task"
 )
 
@@ -20,6 +21,7 @@ const (
 	MethodTaskGet    = "task.get"
 	MethodTaskCreate = "task.create"
 	MethodTaskCancel = "task.cancel"
+	MethodRunPending = "run.pending"
 	MethodRunApprove = "run.approve"
 	MethodRunDeny    = "run.deny"
 	MethodMemoryGet  = "memory.get"
@@ -80,6 +82,11 @@ type TaskCreateParams struct {
 	Agent string `json:"agent"`
 }
 
+// RunPendingResult lists the tool calls waiting for approval.
+type RunPendingResult struct {
+	Approvals []run.Approval `json:"approvals"`
+}
+
 // DecisionParams names the tool call being approved or denied.
 type DecisionParams struct {
 	CallID string `json:"callId"`
@@ -100,6 +107,7 @@ func (g *Gateway) methodTable() map[string]Handler {
 		MethodTaskGet:    handle(g.taskGet),
 		MethodTaskCreate: handle(g.taskCreate),
 		MethodTaskCancel: handle(g.taskCancel),
+		MethodRunPending: handle(g.runPending),
 		MethodRunApprove: handle(g.decide(true)),
 		MethodRunDeny:    handle(g.decide(false)),
 		MethodMemoryGet:  handle(g.memoryGet),
@@ -144,6 +152,10 @@ func (g *Gateway) taskCreate(ctx context.Context, p TaskCreateParams) (task.Task
 
 func (g *Gateway) taskCancel(ctx context.Context, p IDParams) (task.Task, error) {
 	return g.deps.Dispatch.CancelTask(ctx, p.ID)
+}
+
+func (g *Gateway) runPending(context.Context, Empty) (RunPendingResult, error) {
+	return RunPendingResult{Approvals: nonNil(g.deps.Runs.Pending())}, nil
 }
 
 func (g *Gateway) decide(approve bool) func(context.Context, DecisionParams) (Empty, error) {

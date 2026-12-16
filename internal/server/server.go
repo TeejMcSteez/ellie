@@ -1,6 +1,6 @@
 // Package server is a gateway's HTTP transport. It serves the protocol over
 // WebSocket at /ws and as plain JSON at POST /rpc, signs people in with
-// tokens, and serves nothing else yet (the web UI comes in stage 7). It knows
+// tokens, and serves the web UI's files. It knows
 // the gateway only through the small Gateway interface, so it imports no
 // package that does the gateway's work.
 package server
@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -45,6 +46,7 @@ type Config struct {
 type Deps struct {
 	Gateway Gateway
 	Tokens  Tokens
+	Assets  fs.FS // the web UI's files, with index.html at the root; nil serves no UI
 }
 
 // shutdownTimeout bounds how long Serve waits for open requests once its
@@ -79,10 +81,26 @@ func New(cfg Config, deps Deps) (*Server, error) {
 	if s.log == nil {
 		s.log = slog.Default()
 	}
-	s.mux.HandleFunc("POST /auth/setup", s.handleSetup)
-	s.mux.Handle("POST /rpc", s.requireToken(http.HandlerFunc(s.handleRPC)))
-	s.mux.Handle("GET /ws", s.requireToken(http.HandlerFunc(s.handleWS)))
+	s.mux.Handle("POST /auth/setup", s.fromThisSite(http.HandlerFunc(s.handleSetup)))
+	s.mux.Handle("POST /auth/session", s.fromThisSite(http.HandlerFunc(s.handleSession)))
+	s.mux.Handle("POST /rpc", s.fromThisSite(s.requireToken(http.HandlerFunc(s.handleRPC))))
+	s.mux.Handle("GET /ws", s.fromThisSite(s.requireToken(http.HandlerFunc(s.handleWS))))
+	if deps.Assets != nil {
+		s.mux.Handle("GET /", withPageHeaders(http.FileServerFS(deps.Assets)))
+	}
 	return s, nil
+}
+
+// withPageHeaders adds headers that keep the UI's pages from loading
+// anything from elsewhere or being framed by another site.
+func withPageHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Handler returns the server's HTTP handler, for tests and for callers that

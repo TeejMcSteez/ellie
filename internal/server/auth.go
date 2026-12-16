@@ -58,6 +58,39 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("new sign-in token issued")
+	setCookie(w, r, token)
+	s.writeJSON(w, http.StatusOK, SetupResult{Token: token})
+}
+
+// SessionParams is the body of POST /auth/session.
+type SessionParams struct {
+	Token string `json:"token"`
+}
+
+// handleSession checks a long-lived token and sets it as the cookie, so a
+// browser can sign in with a token the command line already has.
+func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	var p SessionParams
+	if err := decodeBody(r, &p); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	ok, err := s.tokens.HasToken(r.Context(), HashToken(p.Token))
+	if err != nil {
+		s.log.Error("check token", "err", err)
+		s.writeError(w, protocol.Errorf(protocol.CodeInternal, "could not check the token; the gateway's log has the details"))
+		return
+	}
+	if !ok {
+		s.writeError(w, protocol.Errorf(protocol.CodeUnauthorized, "that token is not valid"))
+		return
+	}
+	setCookie(w, r, p.Token)
+	s.writeJSON(w, http.StatusOK, struct{}{})
+}
+
+// setCookie keeps token in the browser where scripts cannot read it.
+func setCookie(w http.ResponseWriter, r *http.Request, token string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName,
 		Value:    token,
@@ -67,7 +100,6 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		Secure:   r.TLS != nil,
 		SameSite: http.SameSiteStrictMode,
 	})
-	s.writeJSON(w, http.StatusOK, SetupResult{Token: token})
 }
 
 // takeSetup reports whether token is the setup token, and if so uses it up.
@@ -81,16 +113,22 @@ func (s *Server) takeSetup(token string) bool {
 	return true
 }
 
-// requireToken lets a request through only with a known token, sent as
-// "Authorization: Bearer <token>" or in the cookie. A request that a page on
-// another site makes from the browser is refused, so the cookie cannot be
-// used by anyone but this gateway's own pages.
-func (s *Server) requireToken(next http.Handler) http.Handler {
+// fromThisSite refuses a request that a page on another site makes from the
+// browser, so the cookie can be used, and set, only by this gateway's pages.
+func (s *Server) fromThisSite(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !sameOrigin(r) {
 			s.writeError(w, protocol.Errorf(protocol.CodeUnauthorized, "requests from other sites are not accepted"))
 			return
 		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requireToken lets a request through only with a known token, sent as
+// "Authorization: Bearer <token>" or in the cookie.
+func (s *Server) requireToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := bearer(r)
 		if token == "" {
 			if c, err := r.Cookie(CookieName); err == nil {

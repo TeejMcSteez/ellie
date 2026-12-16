@@ -137,7 +137,7 @@ func (l Loop) callTool(ctx context.Context, in Input, t tool.Tool, call provider
 		if in.Approve == nil {
 			return fail("This tool needs approval and nobody can give it here.")
 		}
-		approved, err := in.Approve(ctx, call.ID)
+		approved, err := in.Approve(ctx, call)
 		if err != nil {
 			return fail("Approval was not given: %v", err)
 		}

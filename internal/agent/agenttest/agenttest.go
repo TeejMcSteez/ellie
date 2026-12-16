@@ -90,7 +90,7 @@ func (r *recorder) input(approve bool) agent.Input {
 		Spec:    agent.Spec{Name: "tester", SystemPrompt: "You are terse.", Model: "test-model", MaxTurns: 5},
 		History: []provider.Message{provider.TextMessage(provider.RoleUser, "Say hello.")},
 		Tools:   []tool.Tool{r.tool("echo", false), r.tool("guarded", true)},
-		Approve: func(context.Context, string) (bool, error) { return approve, nil },
+		Approve: func(context.Context, provider.ToolCall) (bool, error) { return approve, nil },
 	}
 }
 

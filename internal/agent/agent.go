@@ -43,9 +43,9 @@ type Input struct {
 	Spec    Spec
 	History []provider.Message
 	Tools   []tool.Tool
-	// Approve is called for a tool that needs approval and blocks until a
-	// person decides; tool.Gate.Wait fits. If nil, such calls are denied.
-	Approve func(ctx context.Context, callID string) (bool, error)
+	// Approve is called for a tool call that needs approval and blocks until
+	// a person decides. If nil, such calls are denied.
+	Approve func(ctx context.Context, call provider.ToolCall) (bool, error)
 }
 
 // Result is what a run produced.

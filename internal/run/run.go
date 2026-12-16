@@ -11,9 +11,11 @@ package run
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -83,7 +85,8 @@ type Manager struct {
 	ctx      context.Context // set by Run; runs start only once it is
 	closed   bool
 	sessions map[string]*session
-	ready    []string // sessions with a job waiting and none running, oldest first
+	pending  map[string]Approval // tool calls waiting for a person, by call ID
+	ready    []string            // sessions with a job waiting and none running, oldest first
 	running  int
 	wg       sync.WaitGroup
 }
@@ -105,7 +108,7 @@ func New(cfg Config, b *bus.Bus) *Manager {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Manager{limit: limit, bus: b, log: log, sessions: make(map[string]*session)}
+	return &Manager{limit: limit, bus: b, log: log, sessions: make(map[string]*session), pending: make(map[string]Approval)}
 }
 
 // Run starts the jobs submitted so far and those submitted later, until ctx
@@ -184,6 +187,26 @@ func (m *Manager) Stop(sessionID string) bool {
 	}
 	s.cancel()
 	return true
+}
+
+// Approval is a tool call that a run is waiting for a person to decide on.
+type Approval struct {
+	CallID  string          `json:"callId"`
+	RunID   string          `json:"runId"`
+	Session string          `json:"session"` // "main" or the task's ID
+	Tool    string          `json:"tool"`
+	Input   json.RawMessage `json:"input"`
+	Asked   time.Time       `json:"asked"`
+}
+
+// Pending returns the tool calls waiting for a decision, oldest first, so a
+// client that connects late can still show them.
+func (m *Manager) Pending() []Approval {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := slices.Collect(maps.Values(m.pending))
+	slices.SortFunc(out, func(a, b Approval) int { return a.Asked.Compare(b.Asked) })
+	return out
 }
 
 // Decide approves or denies a tool call that a run is waiting on. It fails
@@ -265,11 +288,19 @@ func (m *Manager) execute(ctx context.Context, runID string, job Job) (res agent
 	if err != nil {
 		return agent.Result{}, err
 	}
-	in.Approve = func(ctx context.Context, callID string) (bool, error) {
+	in.Approve = func(ctx context.Context, call provider.ToolCall) (bool, error) {
+		m.mu.Lock()
+		m.pending[call.ID] = Approval{CallID: call.ID, RunID: runID, Session: job.Session, Tool: call.Name, Input: call.Input, Asked: time.Now()}
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			delete(m.pending, call.ID)
+			m.mu.Unlock()
+		}()
 		if job.Waiting != nil {
 			job.Waiting(ctx, true)
 		}
-		approved, err := m.gate.Wait(ctx, callID)
+		approved, err := m.gate.Wait(ctx, call.ID)
 		if err == nil && job.Waiting != nil {
 			job.Waiting(ctx, false)
 		}

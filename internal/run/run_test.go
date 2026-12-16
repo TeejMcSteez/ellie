@@ -252,7 +252,7 @@ func TestApproval(t *testing.T) {
 			waiting []bool
 		)
 		job := r.job("task", runnerFunc(func(ctx context.Context, in agent.Input, _ func(agent.Event)) (agent.Result, error) {
-			ok, err := in.Approve(ctx, "call_1")
+			ok, err := in.Approve(ctx, provider.ToolCall{ID: "call_1", Name: "send", Input: json.RawMessage(`{}`)})
 			if err != nil {
 				return agent.Result{}, err
 			}
@@ -267,6 +267,9 @@ func TestApproval(t *testing.T) {
 		}
 		synctest.Wait()
 
+		if p := m.Pending(); len(p) != 1 || p[0].CallID != "call_1" || p[0].Session != "task" || p[0].Tool != "send" {
+			t.Errorf("Pending() = %+v, want the one waiting call", p)
+		}
 		if err := m.Decide("call_unknown", true); protocol.CodeOf(err) != protocol.CodeNotFound {
 			t.Errorf("Decide(unknown) error = %v, want not_found", err)
 		}
@@ -278,6 +281,9 @@ func TestApproval(t *testing.T) {
 		_, finished := r.snapshot()
 		if len(finished) != 1 || finished[0].res.Text != "approved" {
 			t.Errorf("finished = %+v, want an approved run", finished)
+		}
+		if p := m.Pending(); len(p) != 0 {
+			t.Errorf("Pending() after the decision = %+v, want none", p)
 		}
 		if len(waiting) != 2 || !waiting[0] || waiting[1] {
 			t.Errorf("Waiting hook calls = %v, want [true false]", waiting)

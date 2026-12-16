@@ -196,8 +196,8 @@ func TestSmallMethods(t *testing.T) {
 
 	var info InfoResult
 	call(t, g, MethodInfo, nil, &info)
-	if info.ID != "root" || len(info.Methods) != 12 {
-		t.Errorf("gateway.info = %+v, want root and 12 methods", info)
+	if info.ID != "root" || len(info.Methods) != 13 {
+		t.Errorf("gateway.info = %+v, want root and 13 methods", info)
 	}
 
 	call(t, g, MethodMemorySet, MemoryParams{Text: "Prefers aisle seats."}, nil)
@@ -212,6 +212,12 @@ func TestSmallMethods(t *testing.T) {
 	call(t, g, MethodTaskCancel, IDParams{ID: created.ID}, &canceled)
 	if canceled.ID != created.ID || canceled.State != task.Canceled {
 		t.Errorf("task.cancel = %+v, want the task canceled", canceled)
+	}
+
+	var pending RunPendingResult
+	call(t, g, MethodRunPending, nil, &pending)
+	if pending.Approvals == nil || len(pending.Approvals) != 0 {
+		t.Errorf("run.pending = %+v, want an empty list", pending)
 	}
 
 	var empty ChatListResult

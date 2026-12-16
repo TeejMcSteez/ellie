@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -346,5 +347,51 @@ func TestServeStopsWithOpenConnections(t *testing.T) {
 func TestNewRequiresDeps(t *testing.T) {
 	if _, err := New(Config{}, Deps{}); err == nil {
 		t.Error("New with nothing succeeded")
+	}
+}
+
+func TestSession(t *testing.T) {
+	ts, _ := newTest(t)
+	if status, _, _ := post(t, ts, "/auth/session", "", nil, `{"token":"nope"}`); status != http.StatusUnauthorized {
+		t.Errorf("unknown token: status %d, want 401", status)
+	}
+	evil := http.Header{"Origin": {"https://evil.example"}}
+	if status, _, _ := post(t, ts, "/auth/session", "", evil, `{"token":"`+goodToken+`"}`); status != http.StatusUnauthorized {
+		t.Errorf("from another site: status %d, want 401", status)
+	}
+	status, _, resp := post(t, ts, "/auth/session", "", nil, `{"token":"`+goodToken+`"}`)
+	if status != http.StatusOK {
+		t.Fatalf("known token: status %d", status)
+	}
+	if c := resp.Cookies(); len(c) != 1 || c[0].Name != CookieName || c[0].Value != goodToken {
+		t.Errorf("cookies = %v, want the token set as %s", c, CookieName)
+	}
+}
+
+func TestAssets(t *testing.T) {
+	assets := fstest.MapFS{
+		"index.html":    {Data: []byte("<!doctype html><title>Ellie</title>")},
+		"assets/app.js": {Data: []byte("console.log(1)")},
+	}
+	s, err := New(Config{GatewayID: "root", Log: slog.New(slog.DiscardHandler)},
+		Deps{Gateway: &fakeGateway{}, Tokens: &fakeTokens{hashes: map[string]bool{}}, Assets: assets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	for path, want := range map[string]string{"/": "<title>Ellie</title>", "/assets/app.js": "console.log"} {
+		resp, err := ts.Client().Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), want) {
+			t.Errorf("GET %s: %s %q", path, resp.Status, body)
+		}
+		if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
+			t.Errorf("GET %s: Content-Security-Policy = %q", path, csp)
+		}
 	}
 }
