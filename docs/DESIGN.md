@@ -170,7 +170,7 @@ type Error struct {
 }
 ```
 
-The first frame on a connection is `connect` (protocol version, token, role); the answer carries the gateway's ID, instance ID and descendant instance IDs. Methods with side effects take an `idempotencyKey`. The same method dispatch is also exposed as `POST /rpc` so it can be driven with `curl`.
+Signing in happens on the HTTP request that opens a connection (see Authentication). The first frame on a connection is a `connect` request carrying the protocol version; the answer carries the gateway's ID, and from stage 8 its instance ID and its descendants'. No other request is answered before it. After it, requests run concurrently (up to 16 at a time per connection) and are answered as they finish, and every event the gateway publishes is sent. A frame that is not a valid request closes the connection. The same method dispatch is also exposed as `POST /rpc` so it can be driven with `curl`: the body is `{method, target, params}`, and the answer is `{result}` or `{error}` with the HTTP status for its code. Methods with side effects will take an `idempotencyKey` from stage 7, when the web UI starts retrying after a reconnect.
 
 ### Gateway (`internal/gateway`)
 
@@ -423,7 +423,7 @@ Each gateway keeps one markdown notes document in its store. It is added to ever
 ## 4. Package layout and dependency rules
 
 ```text
-cmd/ellie/           main: flags, config, signal handling, all wiring
+cmd/ellie/           main: serve, login, chat and tasks commands; default prompts; all wiring
 internal/
   config/              load and validate YAML, expand ${ENV} secrets
   protocol/            wire types: frames, paths, errors; imports nothing internal
@@ -446,7 +446,7 @@ internal/
   routine/             scheduler
   gateway/             method table and router, child mounting and supervision
     remote/            Peer implementation over WebSocket
-  server/              HTTP and WebSocket transport, auth, static assets
+  server/              HTTP and WebSocket transport, sign-in tokens, later static assets
 web/
   src/                 React components (.jsx) and the protocol client
   vendor/              pinned React, ReactDOM and scheduler sources
@@ -462,7 +462,7 @@ flowchart TB
   cmd["cmd/ellie"] --> server
   cmd --> gateway
   cmd --> config
-  server --> gateway
+  server --> protocol
   server --> web
   gateway --> dispatch
   gateway --> routine
@@ -487,14 +487,14 @@ Rules, checked by a test in `internal/archtest` that parses every package's impo
 
 1. Arrows point down only. Domain packages (`chat`, `task`, `routine`) never import `gateway`, `server`, `dispatch` or `run`, and `run` knows nothing of chats or tasks.
 2. `provider` and `tool` import no other internal package. `agent` imports only those two. None of them import `store`, `bus`, `chat`, `task` or `gateway`, so the agent core stays usable on its own.
-3. Interfaces are declared by the package that uses them. `agent` needs no storage, because its caller persists what a run returns; `tool/builtin` declares the small task and memory interfaces its tools call, and `dispatch` fills them; `cmd/ellie` passes in the concrete services.
+3. Interfaces are declared by the package that uses them. `agent` needs no storage, because its caller persists what a run returns; `tool/builtin` declares the small task and memory interfaces its tools call, and `dispatch` fills them; `server` declares the two-method `Gateway` and `Tokens` it serves, so it imports neither `gateway` nor `store`; `cmd/ellie` passes in the concrete services.
 4. Only `cmd/ellie` constructs and connects concrete types. No `init()` side effects, no package-level mutable state, no service locator.
 
 ## 5. Runtime model
 
 ### Concurrency
 
-- **Ownership.** `Gateway.Run` starts every long-lived goroutine (server, scheduler, run manager, child supervisors) under one `errgroup` tied to its context. Nothing is started that cannot be stopped by canceling that context.
+- **Ownership.** `Gateway.Run` starts every long-lived goroutine of the gateway (scheduler, run manager, child supervisors) tied to its context, and `cmd/ellie` runs it and the server's `Serve` under one context, so either failing stops both. Nothing is started that cannot be stopped by canceling that context.
 - **Runs.** Each agent run is a goroutine started by `run.Manager` and bounded by its semaphore. Work waiting for a slot sits in the store as a `queued` task, not as a blocked goroutine.
 - **Cancellation.** Every call takes `context.Context` first. Stopping a task cancels its run context, which aborts the HTTP request to the provider and is passed to tools. Model calls and tool calls also get their own timeouts.
 - **Channels vs mutexes.** Channels for streams and hand-offs (events, run results). Mutexes for small shared maps such as the method registry and child table. No lock is held across I/O or a channel send.
@@ -503,32 +503,38 @@ Rules, checked by a test in `internal/archtest` that parses every package's impo
 
 ### Persistence
 
-One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries and memory so far; routines, delegations, idempotency_keys and tokens come with the stages that use them, each in a new migration. `store` returns its own plain row types and the errors `ErrNotFound` and `ErrConflict`; which task states exist and which moves are legal is decided in `task`, while `store` only refuses a move from a state the task is no longer in.
+One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries, memory and tokens so far; idempotency_keys, routines and delegations come with the stages that use them, each in a new migration. `store` returns its own plain row types and the errors `ErrNotFound` and `ErrConflict`; which task states exist and which moves are legal is decided in `task`, while `store` only refuses a move from a state the task is no longer in.
 
 ### Configuration
 
-One YAML file describes a gateway and its children. Secrets are never written in it; values like `${WORK_API_KEY}` are read from the environment at start. Model names are plain config values chosen by you.
+One YAML file describes a gateway. Secrets are never written in it; values like `${WORK_API_KEY}` are read from the environment when the file is loaded (quote them, since `{` and `}` mean something to YAML), inside values only, so a variable can never add YAML structure. A variable that is not set is an error that names it, and an unknown key is an error rather than silently ignored. Model names are plain config values chosen by you.
 
 ```yaml
 id: root
-listen: 127.0.0.1:7420
-data_dir: ~/.ellie/root
+listen: 127.0.0.1:7420             # the default; loopback only
+data_dir: ~/.ellie/root            # the default; a relative path is taken from this file's folder
+coordinator: coordinator           # the default; the agent that answers the main conversation
 providers:
-  personal: { kind: anthropic, api_key: ${PERSONAL_API_KEY} }
+  personal: { kind: anthropic, api_key: "${PERSONAL_API_KEY}" }
   local:    { kind: ollama, base_url: http://127.0.0.1:11434 }
 agents:
-  coordinator: { provider: personal, model: ${COORDINATOR_MODEL}, tools: [reply, start_task, message_task, memory_read, memory_write] }
-  worker:      { provider: personal, model: ${WORKER_MODEL}, tools: [update_task, finish_task, http_fetch] }
+  coordinator: { provider: personal, model: "${COORDINATOR_MODEL}", tools: [start_task, memory_write] }
+  worker:      { provider: local, model: "${WORKER_MODEL}", tools: [update_task], max_turns: 30 }
+```
+
+An agent may set `prompt` to replace Ellie's default system prompt for its role, and `max_tokens`. Provider kinds are `anthropic`, `openai` (any OpenAI-compatible endpoint, with `base_url`) and `ollama`. `config` checks what it can on its own (kinds, keys, that every agent's provider exists and the coordinator is defined); tool names are checked by `dispatch` when the gateway starts. Children come in stage 8:
+
+```yaml
 children:
   - id: work
     inline: ./work.yaml            # in-process child with its own config and data dir
   - id: lab
-    remote: { url: wss://lab.local:7420/ws, token: ${LAB_LINK_TOKEN} }
+    remote: { url: wss://lab.local:7420/ws, token: "${LAB_LINK_TOKEN}" }
 ```
 
 ### Authentication
 
-- **You to a gateway.** On first start the gateway prints a one-time setup token; you exchange it for a long-lived token (stored hashed) and the browser keeps a session cookie. Default listen address is loopback.
+- **You to a gateway.** A gateway with no tokens yet, or started with `ellie serve -setup`, prints a one-time setup token. `POST /auth/setup` exchanges it for a long-lived token: `ellie login` saves that in `~/.ellie/cli.json` (readable only by you), and a browser gets it as an `HttpOnly`, `SameSite=Strict` cookie. Only a SHA-256 hash of each token is stored; tokens are 130 random bits, so there is nothing to guess. `/rpc` and `/ws` take the token as `Authorization: Bearer` or the cookie, and refuse any request whose `Origin` is another site, so a page elsewhere cannot use the cookie. The default listen address is loopback.
 - **Parent to remote child.** The parent always dials the child; a child never dials out. Each link has its own token, listed by hash in the child's config with the `parent` role. TLS is required unless the address is loopback, a Unix socket, or on a private overlay network you declare as trusted in config (such as a Tailscale or NetBird interface, which already encrypts traffic). The `parent` role may call methods and subscribe to events, but cannot read the child's config or tokens.
 - **Trust.** Events and results from a child are data. A child cannot approve a tool call in its parent, and an agent never treats text from another gateway as your instruction.
 

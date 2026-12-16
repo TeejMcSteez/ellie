@@ -1,0 +1,208 @@
+// Package config loads a gateway's YAML configuration file. Secrets are never
+// written in the file: a value such as ${WORK_API_KEY} is read from the
+// environment when the file is loaded. config imports nothing else from this
+// module; cmd/ellie turns a Config into running services.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// DefaultListen is the address a gateway serves on when the file names none.
+// It is loopback, so nothing outside this machine can reach a fresh gateway.
+const DefaultListen = "127.0.0.1:7420"
+
+// DefaultCoordinator is the agent that answers the main conversation when the
+// file does not name one.
+const DefaultCoordinator = "coordinator"
+
+// Provider kinds.
+const (
+	KindAnthropic = "anthropic" // the Messages API
+	KindOpenAI    = "openai"    // any OpenAI-compatible Chat Completions endpoint
+	KindOllama    = "ollama"    // Ollama's native chat API
+)
+
+var kinds = []string{KindAnthropic, KindOpenAI, KindOllama}
+
+// Config describes one gateway.
+type Config struct {
+	ID          string              `yaml:"id"`
+	Listen      string              `yaml:"listen"`      // host:port; DefaultListen if empty
+	DataDir     string              `yaml:"data_dir"`    // ~/.ellie/<id> if empty; relative to the file
+	Coordinator string              `yaml:"coordinator"` // DefaultCoordinator if empty
+	Providers   map[string]Provider `yaml:"providers"`
+	Agents      map[string]Agent    `yaml:"agents"`
+}
+
+// Provider is one model API the gateway can call.
+type Provider struct {
+	Kind    string `yaml:"kind"`     // KindAnthropic, KindOpenAI or KindOllama
+	APIKey  string `yaml:"api_key"`  // required for anthropic; optional for local servers
+	BaseURL string `yaml:"base_url"` // empty means the provider's public default
+}
+
+// Agent is one agent the gateway runs. Every agent but the coordinator runs
+// tasks.
+type Agent struct {
+	Provider  string   `yaml:"provider"` // a key of Config.Providers
+	Model     string   `yaml:"model"`
+	Tools     []string `yaml:"tools"`      // tool names; checked when the gateway starts
+	Prompt    string   `yaml:"prompt"`     // system prompt; empty means Ellie's default for the role
+	MaxTurns  int      `yaml:"max_turns"`  // model calls per run; 0 means the default
+	MaxTokens int      `yaml:"max_tokens"` // output tokens per model call; 0 leaves it to the provider
+}
+
+// Env looks up an environment variable, as os.LookupEnv does.
+type Env func(name string) (string, bool)
+
+// Load reads the file at path with values from the process environment.
+// A relative data_dir is taken from the file's directory.
+func Load(path string) (Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	cfg, err := Parse(data, os.LookupEnv)
+	if err != nil {
+		return Config{}, fmt.Errorf("config %s: %w", path, err)
+	}
+	if !filepath.IsAbs(cfg.DataDir) {
+		cfg.DataDir = filepath.Join(filepath.Dir(path), cfg.DataDir)
+	}
+	return cfg, nil
+}
+
+// Parse decodes a configuration, expands ${NAME} from env, fills in defaults
+// and checks the result. An unknown field is an error, so a misspelt key is
+// not silently ignored. A data_dir starting with ~/ is taken from $HOME.
+func Parse(data []byte, env Env) (Config, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return Config{}, err
+	}
+	if err := expand(&doc, env); err != nil {
+		return Config{}, err
+	}
+	// Expansion works on the parsed tree, so a value from the environment can
+	// never add YAML structure. Re-encoding lets the strict decoder check it.
+	expanded, err := yaml.Marshal(&doc)
+	if err != nil {
+		return Config{}, err
+	}
+	var cfg Config
+	dec := yaml.NewDecoder(bytes.NewReader(expanded))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.setDefaults(env); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// expand replaces ${NAME} in every scalar value under n. Every variable that
+// is not set is named in the error; values are never included in it.
+func expand(n *yaml.Node, env Env) error {
+	var missing []string
+	var walk func(*yaml.Node)
+	walk = func(n *yaml.Node) {
+		if n.Kind == yaml.ScalarNode {
+			n.Value = envRef.ReplaceAllStringFunc(n.Value, func(ref string) string {
+				name := envRef.FindStringSubmatch(ref)[1]
+				v, ok := env(name)
+				if !ok {
+					missing = append(missing, name)
+				}
+				return v
+			})
+			return
+		}
+		for _, c := range n.Content {
+			walk(c)
+		}
+	}
+	walk(n)
+	if len(missing) > 0 {
+		slices.Sort(missing)
+		return fmt.Errorf("environment variables not set: %s", strings.Join(slices.Compact(missing), ", "))
+	}
+	return nil
+}
+
+func (c *Config) setDefaults(env Env) error {
+	if c.Listen == "" {
+		c.Listen = DefaultListen
+	}
+	if c.Coordinator == "" {
+		c.Coordinator = DefaultCoordinator
+	}
+	if c.DataDir == "" && c.ID != "" {
+		c.DataDir = "~/.ellie/" + c.ID
+	}
+	if rest, ok := strings.CutPrefix(c.DataDir, "~/"); ok {
+		home, ok := env("HOME")
+		if !ok || home == "" {
+			return errors.New("data_dir starts with ~/ but HOME is not set")
+		}
+		c.DataDir = filepath.Join(home, rest)
+	}
+	return nil
+}
+
+// Validate checks what can be checked without starting anything. Tool names
+// and the gateway ID's format are checked by the packages that use them.
+func (c Config) Validate() error {
+	var errs []error
+	add := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
+	if c.ID == "" {
+		add("id is required")
+	}
+	if c.Listen == "" {
+		add("listen is required")
+	}
+	if c.DataDir == "" {
+		add("data_dir is required")
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.Providers)) {
+		p := c.Providers[name]
+		switch {
+		case !slices.Contains(kinds, p.Kind):
+			add("provider %s: kind %q is not one of %s", name, p.Kind, strings.Join(kinds, ", "))
+		case p.Kind == KindAnthropic && p.APIKey == "":
+			add("provider %s: api_key is required", name)
+		}
+	}
+	if _, ok := c.Agents[c.Coordinator]; !ok {
+		add("agents: no agent named %q to be the coordinator", c.Coordinator)
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.Agents)) {
+		a := c.Agents[name]
+		if _, ok := c.Providers[a.Provider]; !ok {
+			add("agent %s: no provider named %q", name, a.Provider)
+		}
+		if a.Model == "" {
+			add("agent %s: model is required", name)
+		}
+		if a.MaxTurns < 0 || a.MaxTokens < 0 {
+			add("agent %s: max_turns and max_tokens cannot be negative", name)
+		}
+	}
+	return errors.Join(errs...)
+}

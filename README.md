@@ -8,6 +8,45 @@ gateways, in the same process or on another machine.
 Ellie is being built in stages. The design, the decisions behind it and the
 build plan are in [docs/DESIGN.md](docs/DESIGN.md).
 
+## Run
+
+Write a config file, `ellie.yaml`. Keys stay in the environment; the file
+only names them. Model names are yours to choose.
+
+```yaml
+id: root
+providers:
+  personal: { kind: anthropic, api_key: "${PERSONAL_API_KEY}" }
+  local:    { kind: ollama }
+agents:
+  coordinator: { provider: personal, model: "${COORDINATOR_MODEL}", tools: [start_task, memory_write] }
+  worker:      { provider: local, model: "${WORKER_MODEL}", tools: [update_task] }
+```
+
+Start the gateway. The first time, it prints a one-time setup token.
+
+```sh
+ellie serve -config ellie.yaml
+```
+
+In another terminal, sign in once, then talk to it:
+
+```sh
+ellie login <setup token>
+ellie chat "Find me a dentist open on Saturdays."
+ellie tasks
+```
+
+Everything the commands do is also plain JSON over HTTP, so you can use curl
+with the token that `ellie login` saved in `~/.ellie/cli.json`:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -d '{"method":"task.list"}' http://127.0.0.1:7420/rpc
+```
+
+The gateway listens on loopback only. To reach it from another machine, put
+both on a private network such as Tailscale or NetBird.
+
 ## Develop
 
 You need Go (the version in `go.mod` or newer) and

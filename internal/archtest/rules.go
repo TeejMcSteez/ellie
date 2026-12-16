@@ -52,5 +52,5 @@ var ModuleRules = Rules{
 		"internal/run", "internal/task",
 	},
 	"internal/gateway/remote": {"internal/gateway", "internal/protocol"},
-	"internal/server":         {"internal/gateway", "internal/protocol", "web"},
+	"internal/server":         {"internal/protocol"},
 }

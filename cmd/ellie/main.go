@@ -1,40 +1,259 @@
-// Command ellie runs an Ellie gateway. The design is in docs/DESIGN.md.
+// Command ellie runs an Ellie gateway and talks to one from the command
+// line. The design is in docs/DESIGN.md.
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"log/slog"
+	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"ellie/internal/chat"
+	"ellie/internal/config"
+	"ellie/internal/gateway"
+	"ellie/internal/protocol"
 )
 
 // version is set at build time with -ldflags "-X main.version=<version>".
 var version = "dev"
 
-const usage = `usage: ellie <command>
+const usage = `usage: ellie <command> [flags]
 
 commands:
-  version   print the version and exit`
+  serve     run a gateway (flags: -config, -setup)
+  login     sign this command line in to a gateway with its setup token
+  chat      send a message to the main conversation and print the reply
+  tasks     list recent tasks
+  version   print the version and exit
+
+Run "ellie <command> -h" for a command's flags`
 
 var errUsage = errors.New(usage)
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	home, _ := os.UserHomeDir() // without a home, login cannot save and says so
+	e := env{
+		stdout:    os.Stdout,
+		stderr:    os.Stderr,
+		getenv:    os.Getenv,
+		credsPath: filepath.Join(home, ".ellie", "cli.json"),
+		http:      http.DefaultClient,
+	}
+	err := e.run(ctx, os.Args[1:])
+	stop()
+	switch {
+	case err == nil, errors.Is(err, flag.ErrHelp):
+	case errors.Is(err, errUsage):
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
+	default:
+		fmt.Fprintln(os.Stderr, "ellie:", err)
+		os.Exit(1)
 	}
 }
 
-// run executes one command. It is separate from main so tests can call it.
-func run(args []string, stdout io.Writer) error {
+// env is what a command may use from the outside world, so tests can supply
+// their own.
+type env struct {
+	stdout, stderr io.Writer
+	getenv         func(string) string
+	credsPath      string // where login saves credentials
+	http           *http.Client
+}
+
+// run executes one command.
+func (e env) run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return errUsage
 	}
-	switch args[0] {
+	cmd, args := args[0], args[1:]
+	switch cmd {
 	case "version":
-		_, err := fmt.Fprintln(stdout, version)
+		_, err := fmt.Fprintln(e.stdout, version)
 		return err
+	case "serve":
+		return e.serve(ctx, args)
+	case "login":
+		return e.login(ctx, args)
+	case "chat":
+		return e.chat(ctx, args)
+	case "tasks":
+		return e.tasks(ctx, args)
 	default:
-		return fmt.Errorf("unknown command %q\n\n%w", args[0], errUsage)
+		return fmt.Errorf("unknown command %q\n\n%w", cmd, errUsage)
 	}
+}
+
+func (e env) flags(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet("ellie "+name, flag.ContinueOnError)
+	fs.SetOutput(e.stderr)
+	return fs
+}
+
+// serve runs a gateway until ctx ends.
+func (e env) serve(ctx context.Context, args []string) error {
+	fs := e.flags("serve")
+	path := fs.String("config", "ellie.yaml", "the gateway's config file")
+	newSetup := fs.Bool("setup", false, "print a new setup token even if someone has signed in before")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*path)
+	if err != nil {
+		return err
+	}
+	log := slog.New(slog.NewJSONHandler(e.stderr, nil)).With("gateway", cfg.ID)
+	a, err := newApp(ctx, cfg, newProviders(cfg), *newSetup, log)
+	if err != nil {
+		return err
+	}
+	url := "http://" + a.ln.Addr().String()
+	log.Info("serving", "url", url)
+	if a.setupToken != "" {
+		if _, err := fmt.Fprintf(e.stderr, "\nSetup token: %s\nSign in from this machine with:\n  ellie login -url %s %s\n\n", a.setupToken, url, a.setupToken); err != nil {
+			return errors.Join(err, a.close())
+		}
+	}
+	return a.run(ctx)
+}
+
+// login exchanges a setup token and saves the long-lived token it gets.
+func (e env) login(ctx context.Context, args []string) error {
+	fs := e.flags("login")
+	url := fs.String("url", "http://"+config.DefaultListen, "the gateway's address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("login takes the setup token the gateway printed\n\n%w", errUsage)
+	}
+	base := strings.TrimRight(*url, "/")
+	token, err := exchangeSetup(ctx, e.http, base, fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if err := saveCredentials(e.credsPath, credentials{URL: base, Token: token}); err != nil {
+		return fmt.Errorf("signed in, but could not save the token: %w", err)
+	}
+	_, err = fmt.Fprintf(e.stdout, "Signed in to %s.\n", base)
+	return err
+}
+
+func (e env) client() (client, error) {
+	creds, err := loadCredentials(e.credsPath, e.getenv)
+	return client{creds: creds, http: e.http}, err
+}
+
+// chat sends one message to the main conversation and prints the first
+// answer that follows it there.
+func (e env) chat(ctx context.Context, args []string) error {
+	fs := e.flags("chat")
+	timeout := fs.Duration("timeout", 5*time.Minute, "how long to wait for the answer")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	text := strings.Join(fs.Args(), " ")
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("chat takes the message to send\n\n%w", errUsage)
+	}
+	c, err := e.client()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	s, err := c.dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.close()
+
+	// The answer can arrive before chat.send's own response, so main
+	// conversation messages are kept from the moment the message is sent.
+	var seen []chat.Message
+	keep := func(ev protocol.Event) {
+		var m chat.Message
+		if ev.Topic == chat.TopicMessageCreated && json.Unmarshal(ev.Data, &m) == nil && m.ThreadID == "" {
+			seen = append(seen, m)
+		}
+	}
+	id, err := s.send(ctx, gateway.MethodChatSend, gateway.ChatSendParams{Text: text})
+	if err != nil {
+		return err
+	}
+	res, err := s.await(ctx, id, keep)
+	if err != nil {
+		return err
+	}
+	var sent chat.Message
+	if err := json.Unmarshal(res, &sent); err != nil {
+		return err
+	}
+	for {
+		for _, m := range seen {
+			if m.Author != chat.AuthorUser && m.ID != sent.ID && !m.CreatedAt.Before(sent.CreatedAt) {
+				return e.printMessage(m)
+			}
+		}
+		seen = seen[:0]
+		f, err := s.read(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("no answer within %s; the conversation keeps it when it comes", *timeout)
+			}
+			return err
+		}
+		if f.Type == protocol.TypeEvent {
+			keep(*f.Event)
+		}
+	}
+}
+
+func (e env) printMessage(m chat.Message) error {
+	if m.Author == chat.AuthorSystem {
+		_, err := fmt.Fprintf(e.stdout, "(from Ellie) %s\n", m.Text)
+		return err
+	}
+	_, err := fmt.Fprintln(e.stdout, m.Text)
+	return err
+}
+
+// tasks prints recent tasks, newest first.
+func (e env) tasks(ctx context.Context, args []string) error {
+	fs := e.flags("tasks")
+	limit := fs.Int("limit", 20, "how many tasks to list")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	c, err := e.client()
+	if err != nil {
+		return err
+	}
+	var res gateway.TaskListResult
+	if err := c.call(ctx, gateway.MethodTaskList, gateway.TaskListParams{Limit: *limit}, &res); err != nil {
+		return err
+	}
+	if len(res.Tasks) == 0 {
+		_, err := fmt.Fprintln(e.stdout, "No tasks yet.")
+		return err
+	}
+	// A tabwriter buffers everything, so a write error shows up in Flush.
+	w := tabwriter.NewWriter(e.stdout, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "STATE\tID\tTITLE")
+	for _, t := range res.Tasks {
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\n", t.State, t.ID, t.Title)
+	}
+	return w.Flush()
 }
