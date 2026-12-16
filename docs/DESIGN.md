@@ -437,7 +437,7 @@ internal/
     fake/              scripted provider for tests
     providertest/      contract suite every Provider must pass
   tool/                Tool interface, Func helper, registry, approval gate
-    builtin/           reply, start_task, memory_*, http_fetch, ...
+    builtin/           start_task, update_task, memory_write; later message_task, http_fetch
   agent/               Runner interface and the built-in Loop
   run/                 run Manager: pool, per-session queue, cancellation
   dispatch/            who answers what: coordinator and worker runs, their history and reports
