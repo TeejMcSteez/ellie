@@ -28,7 +28,8 @@ type Step struct {
 
 // Tasks is what the task tools need.
 type Tasks interface {
-	// StartTask queues a task for the named agent and returns its ID.
+	// StartTask queues a task for the named agent and returns a few words
+	// that name it, such as its ID.
 	StartTask(ctx context.Context, title, brief, agent string) (string, error)
 	// SetSteps replaces a task's steps.
 	SetSteps(ctx context.Context, taskID string, steps []Step) error
@@ -54,7 +55,7 @@ func StartTask(tasks Tasks, agents []string) tool.Tool {
 		"properties": map[string]any{
 			"title": map[string]any{"type": "string", "description": "A few words naming the work."},
 			"brief": map[string]any{"type": "string", "description": "Everything the agent needs to know: what to do, what is already known, what to bring back."},
-			"agent": map[string]any{"type": "string", "enum": agents, "description": "Which agent does the work."},
+			"agent": map[string]any{"type": "string", "enum": agents, "description": "Which agent does the work. A name with a gateway's path in front, such as work/researcher, runs the task on that gateway."},
 		},
 		"required":             []string{"title", "brief", "agent"},
 		"additionalProperties": false,

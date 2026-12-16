@@ -122,6 +122,12 @@ children:
 			want: []string{`time_zone "Mars/Olympus"`},
 		},
 		{
+			name: "agent name with a slash",
+			yaml: valid + "  lab/worker: { provider: local, model: small }\n",
+			env:  fullEnv,
+			want: []string{"agent lab/worker: a name cannot contain /"},
+		},
+		{
 			name: "home needed for ~",
 			yaml: "id: root\n",
 			env:  env(nil),

@@ -10,6 +10,7 @@ import { Routines } from "./Routines.jsx";
 import { SignIn } from "./SignIn.jsx";
 import { TaskList } from "./TaskList.jsx";
 import { TaskView } from "./TaskView.jsx";
+import { joinPath } from "./tree.js";
 
 export function App() {
   const [signedIn, setSignedIn] = useState(null); // null while checking
@@ -51,6 +52,11 @@ function Layout() {
     setPath(p);
     location.hash = "#/";
   };
+  // open shows the task with the given ID on the gateway at p.
+  const open = (p, id) => {
+    setPath(p);
+    location.hash = `#/tasks/${encodeURIComponent(id)}`;
+  };
   return (
     <div className="layout">
       <header>
@@ -62,10 +68,15 @@ function Layout() {
         <nav key={path}>
           <a href="#/" className={route.page === "chat" ? "current" : ""}>Main chat</a>
           <a href="#/routines" className={route.page === "routines" ? "current" : ""}>Routines</a>
-          <TaskList currentID={route.page === "task" ? route.id : null} />
+          <TaskList
+            currentID={route.page === "task" ? route.id : null}
+            onOpenDelegated={(rel, id) => open(joinPath(path, rel), id)}
+          />
         </nav>
         <main key={path}>
-          <Approvals />
+          <ConnectionContext value={conn}>
+            <Approvals onOpen={open} />
+          </ConnectionContext>
           <Page route={route} />
         </main>
       </ConnectionContext>

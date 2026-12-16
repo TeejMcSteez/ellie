@@ -88,3 +88,20 @@ func TestPathPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestPathChild(t *testing.T) {
+	tests := []struct {
+		path Path
+		id   string
+		want Path
+	}{
+		{"", "work", "work"},
+		{"work", "lab", "work/lab"},
+		{"a/b", "c", "a/b/c"},
+	}
+	for _, tt := range tests {
+		if got := tt.path.Child(tt.id); got != tt.want {
+			t.Errorf("Path(%q).Child(%q) = %q, want %q", tt.path, tt.id, got, tt.want)
+		}
+	}
+}

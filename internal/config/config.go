@@ -299,6 +299,9 @@ func (c Config) Validate() error {
 	}
 	for _, name := range slices.Sorted(maps.Keys(c.Agents)) {
 		a := c.Agents[name]
+		if strings.Contains(name, "/") {
+			add("agent %s: a name cannot contain /, which joins a gateway's path to an agent's name", name)
+		}
 		if _, ok := c.Providers[a.Provider]; !ok {
 			add("agent %s: no provider named %q", name, a.Provider)
 		}

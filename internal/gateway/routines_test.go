@@ -48,20 +48,22 @@ func TestRoutineWaitsForApproval(t *testing.T) {
 	start(t, g)
 	clock.Advance(15 * time.Minute)
 
+	// The call waits before the task is moved to needs_input, so wait for
+	// both.
 	var pending RunPendingResult
+	var tasks TaskListResult
 	waitUntil(t, "the routine's task to wait for approval", func() bool {
 		call(t, g, MethodRunPending, Empty{}, &pending)
-		return len(pending.Approvals) == 1
+		call(t, g, MethodTaskList, Empty{}, &tasks)
+		return len(pending.Approvals) == 1 && len(tasks.Tasks) == 1 && tasks.Tasks[0].State == task.NeedsInput
 	})
 	select {
 	case <-sent:
 		t.Fatal("the email went out without approval")
 	default:
 	}
-	var tasks TaskListResult
-	call(t, g, MethodTaskList, Empty{}, &tasks)
-	if len(tasks.Tasks) != 1 || tasks.Tasks[0].Title != "Morning summary" || tasks.Tasks[0].State != task.NeedsInput {
-		t.Fatalf("task.list = %+v, want the routine's task waiting on you", tasks.Tasks)
+	if tasks.Tasks[0].Title != "Morning summary" {
+		t.Errorf("task = %+v, want the routine's", tasks.Tasks[0])
 	}
 	_, err = g.Call(t.Context(), protocol.Request{Method: MethodRoutineRun, Params: mustJSON(t, IDParams{ID: r.ID})})
 	if protocol.CodeOf(err) != protocol.CodeConflict {

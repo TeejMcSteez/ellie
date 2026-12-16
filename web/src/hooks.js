@@ -33,14 +33,15 @@ export function useStatus() {
   return status;
 }
 
-// useEvents calls handler(topic, data) for every event the connection
-// passes on. The newest handler is used, so it may read the component's
-// current state.
+// useEvents calls handler(topic, data, source) for every event the
+// connection passes on; source is the path of the gateway it came from, ""
+// for the one connected to. The newest handler is used, so it may read the
+// component's current state.
 export function useEvents(handler) {
   const conn = useConnection();
   const latest = useRef(handler);
   latest.current = handler;
-  useEffect(() => conn.onEvent((e) => latest.current(e.topic, e.data)), [conn]);
+  useEffect(() => conn.onEvent((e) => latest.current(e.topic, e.data, e.source ?? "")), [conn]);
 }
 
 // useLoad calls load(conn) when the component mounts, when any of deps

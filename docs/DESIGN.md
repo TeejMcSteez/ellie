@@ -99,7 +99,7 @@ How the tree behaves:
 | No cycles | Every gateway has a random instance ID. The connect handshake returns the child's instance ID and those of its descendants that are up; a parent refuses a mount that would include itself. Two gateways that dial each other at the same moment each see the other without itself, so paths are also capped at 16 gateways: a parent drops a child whose events come from deeper, and the next connect finds the loop. |
 | Lifecycle | Parent context cancellation stops in-process children. Remote children keep running when the parent goes away; the parent just reconnects. |
 
-Clients choose which gateway they show. The web UI has a picker in its header that lists the tree, built by calling `gateway.info` down from the root, and marks children that are down; the chat, task list, task pages and approvals below it all show the one picked. `ellie chat` and `ellie tasks` take `-gateway work/research`. An approval waiting in a child therefore shows only once that child is picked.
+Clients choose which gateway they show. The web UI has a picker in its header that lists the tree, built by calling `gateway.info` down from the root, and marks children that are down; the chat, task list and task pages below it show the one picked. Approvals are the exception: they are gathered from every gateway in the tree, because a task the coordinator started in a child waits there, and the person should not have to go looking. `ellie chat` and `ellie tasks` take `-gateway work/research`.
 
 Why this is useful: a separate `work` gateway keeps work provider keys, history and memory apart from personal ones; a `lab` gateway on a home server runs tools that need that machine; and a gateway per long-lived subject (a house move, a project) plays the role of a channel in Duet, with its own chat, tasks and memory, while the root still shows everything.
 
@@ -211,7 +211,7 @@ func (g *Gateway) Events(ctx context.Context) (<-chan protocol.Event, error)
 
 `remote.Client` is one connection to a child's WebSocket: `Dial` signs in with a token the child issued and completes connect, `Call` sends a request and waits for its answer, and `Run` reads until the connection ends. It implements `Child`, and is never reconnected: when its `Run` returns, the parent's supervisor dials a new one with the usual backoff, so a remote child that restarts or drops off the network is down for a moment and then back. Calls waiting when the connection drops fail as `unavailable`, never resent. The package knows nothing about the network in between. Because local and remote children share one interface, the router has no special cases. An in-process child is a `*Gateway` with its store, which it closes when `Run` returns; `cmd/ellie` builds them from config. The parent subscribes to a new child's events before running it, so none are missed, and forwards them with `bus.Forward`, which keeps the child's `seq`. A request whose target names no child is `not_found`; one for a child that is down is `unavailable`. `gateway.info` lists the children and whether each is up. The `RestartPolicy` planned earlier was dropped in stage 8: a child is always restarted, and one that should stay down is left out of the config. The gateway does not tag its own log lines with its ID, because only the caller knows its path in the tree.
 
-The methods are listed in one table in `gateway/methods.go`, each with typed params and result: `gateway.info`, `chat.send`, `chat.list`, `thread.get`, `task.list`, `task.get` (with its transcript), `task.create`, `task.cancel`, `run.pending` (the tool calls waiting for a decision, so a page opened later still shows them), `run.approve`, `run.deny`, `memory.get`, `memory.set` and the five `routine.*` methods. `gateway.info` also names the agents that run tasks and routines, for forms that offer a choice. Params are decoded strictly, so an unknown field is a `bad_request` rather than silently ignored. `chat.send` posts to the main conversation only; replying inside a task's thread comes with `message_task`.
+The methods are listed in one table in `gateway/methods.go`, each with typed params and result: `gateway.info`, `chat.send`, `chat.list`, `thread.get`, `task.list`, `task.get` (with its transcript), `task.create`, `task.cancel`, `run.pending` (the tool calls waiting for a decision, so a page opened later still shows them), `run.approve`, `run.deny`, `memory.get`, `memory.set`, the five `routine.*` methods and `delegation.list` (the tasks this gateway started on gateways below it). `gateway.info` also names the agents that run tasks and routines, for forms that offer a choice. Params are decoded strictly, so an unknown field is a `bad_request` rather than silently ignored. `chat.send` posts to the main conversation only; replying inside a task's thread comes with `message_task`.
 
 ### Chat and threads (`internal/chat`)
 
@@ -249,7 +249,17 @@ func (s *Service) Transition(ctx context.Context, id string, to State) (Task, er
 func (s *Service) Finish(ctx context.Context, id string, to State, report string) (Task, error) // done, failed or canceled
 ```
 
-A task always runs in the gateway that owns its agent. When the coordinator starts a task in a child, the parent stores a small delegation record (child path, child task ID, thread to report to) so it can match the child's `task.updated` event to the conversation that asked for it. The child needs no knowledge of the parent for this.
+A task always runs in the gateway that owns its agent, so its thread, transcript and approvals live there. The coordinator reaches agents below its gateway by name: `start_task` offers this gateway's workers and, for every gateway below that is up when the run starts, each of its workers as path and name, such as `work/researcher`. Agent names therefore cannot contain `/`, which config checks. Starting one calls `task.create` on that gateway and stores a delegation in the parent:
+
+| Decision | Choice |
+| --- | --- |
+| What the parent keeps | One row per delegated task: the gateway's path, its task ID, title, agent and the last state heard. The task itself stays in the child. |
+| How the parent hears | The child's `task.updated` events, which reach the parent with their source path. The dispatcher's `Watch` matches them to delegations by path and task ID. |
+| Missed events | A child that was down, or a parent that restarted, misses events. `Watch` asks each gateway below about every unfinished delegation when it starts and once a minute after. A child that no longer has the task fails the delegation; one that cannot be reached is asked again later. |
+| Reporting | When a delegation moves to `done` or `failed`, the parent posts the child's report in its main conversation and starts its coordinator, as for a local task. A task canceled is not reported. The record moves with a compare-and-set, so an event and a catch-up that race report it once. |
+| What the child knows | Nothing about the parent. To the child it is a task created through `task.create`, like one the person started. |
+
+The parent lists its delegations with `delegation.list` and publishes `delegation.updated`; the web UI shows them under the task list as "On other gateways", and opening one switches the picker to that gateway.
 
 ```mermaid
 stateDiagram-v2
@@ -550,7 +560,7 @@ Rules, checked by a test in `internal/archtest` that parses every package's impo
 
 ### Persistence
 
-One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries, memory, tokens and routines so far; delegations come with the stage that uses them, in a new migration. `store` returns its own plain row types and the errors `ErrNotFound` and `ErrConflict`; which task states exist and which moves are legal is decided in `task`, while `store` only refuses a move from a state the task is no longer in.
+One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries, memory, tokens, routines and delegations. `store` returns its own plain row types and the errors `ErrNotFound` and `ErrConflict`; which task states exist and which moves are legal is decided in `task`, while `store` only refuses a move from a state the task is no longer in.
 
 ### Configuration
 
@@ -662,4 +672,5 @@ Each stage is one pull request with tests, and leaves `main` building and runnab
 | 8. Nested gateways in-process | `Mount`, path routing, event forwarding with source prefixes, supervision and restart | Tree of three in one process; a panicking child is restarted while the root keeps serving |
 | 9. Remote children | `remote.Client`, `login -print` tokens, TLS and the plaintext rule, cycle check and depth cap, reconnect with backoff | Two gateways over real sockets with HTTPS and a self-made certificate; stop and restart the child; a gateway mounted on itself refused |
 | 10. Routines | Scheduler, routine methods, `time_zone`, UI page | Fake clock tests fire on schedule, catch up once and skip while busy; a routine's approval-gated tool waits for a decision |
+| 10b. Tasks in child gateways | Delegations, `start_task` with gateway paths, `Watch` and catch-up, `delegation.list`, tree-wide approvals in the UI | A root's coordinator starts a task in an in-process child and passes on its report; catch-up after missed events; a canceled task stays quiet |
 | 11. README and SDK guide | README with setup, config reference, and the two SDK seams with a worked example | A reviewer can add a provider by following it |

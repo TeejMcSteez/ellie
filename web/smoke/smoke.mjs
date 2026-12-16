@@ -27,9 +27,14 @@ const stub = http.createServer((req, res) => {
       chunk({}, true); res.end();
     };
     if (r.model === "work-model") return text("Hello ", "from work.");
+    if (r.model === "work-worker") {
+      if (last.role === "tool") return text("Work's ", "lab report.");
+      return call("update_task", { steps: [{ text: "Read the results", done: true }] });
+    }
     if (names.includes("start_task")) {
       if (last.role === "tool") return text("I've asked for ", "Saturday dentists.");
       if (lastUser?.content.includes("dentist")) return call("start_task", { title: "Dentist", brief: "Find a Saturday dentist.", agent: "worker" });
+      if (lastUser?.content === "ask work") return call("start_task", { title: "Lab results", brief: "Read the results.", agent: "work/worker" });
       return text("Hello ", "from the stub.");
     }
     if (!msgs.some((m) => m.role === "tool")) return call("update_task", { steps: [{ text: "Search nearby", done: true }] });
@@ -56,6 +61,7 @@ providers:
   local: { kind: ollama, base_url: "${stubURL}" }
 agents:
   coordinator: { provider: local, model: work-model }
+  worker: { provider: local, model: work-worker, tools: [update_task] }
 `);
 let serve = spawn(bin, ["serve", "-config", `${work}/ellie.yaml`], { stdio: ["ignore", "inherit", "pipe"] });
 let stderr = "";
@@ -173,6 +179,19 @@ try {
   serve.stderr.on("data", () => {});
   await until(() => $(".status.open"), "the page reconnects when the gateway is back", 15000);
   await until(() => doc.querySelectorAll(".message").length >= 4 && $(".tasks .badge.done"), "after reconnecting the chat and tasks reload");
+
+  await until(() => $(".picker select")?.options.length === 2, "work is back after the restart");
+  type($(".composer textarea"), "ask work");
+  $(".composer").requestSubmit();
+  await until(() => $(".delegations .title")?.textContent === "Lab results" && $(".delegations .gateway")?.textContent === "work",
+    "a task started on work is listed under other gateways");
+  await until(() => $(".delegations .badge.done"), "its state updates live to Done", 10000);
+  await until(() => [...doc.querySelectorAll(".message.system .text")].some((e) => e.textContent.includes("on gateway work) is done")),
+    "work's report comes back to root's main chat");
+  $(".delegations a").click();
+  await until(() => $(".picker select").value === "work" && $(".task h1")?.textContent === "Lab results",
+    "opening it switches to work and shows the task");
+  await until(() => $(".report .text")?.textContent.includes("lab report"), "the task page shows work's report");
   check(errors.length === 0, "no errors in the page" + (errors.length ? ": " + errors.join(" | ") : ""));
   w.close();
 } finally {

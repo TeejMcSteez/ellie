@@ -85,6 +85,9 @@ nav a { display: flex; justify-content: space-between; gap: 0.5rem; padding: 0.4
 nav a.current { background: var(--panel); outline: 1px solid var(--line); }
 nav .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tasks { list-style: none; margin: 0.5rem 0 0; padding: 0; }
+.delegations h2 { font-size: 0.8rem; font-weight: 600; color: var(--muted); margin: 1rem 0.5rem 0; }
+.delegations .title { flex: 1; }
+.delegations .gateway { font-size: 0.75rem; color: var(--muted); }
 
 @media (max-width: 700px) {
   .layout { grid-template: "header" auto "nav" auto "main" 1fr / 1fr; }

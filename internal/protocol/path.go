@@ -77,3 +77,13 @@ func (p Path) Prefix(id string) Path {
 	}
 	return Path(id + "/" + string(p))
 }
+
+// Child returns the path of the child with the given id of the gateway at p:
+// Path("work").Child("lab") is "work/lab", and Path("").Child("work") is
+// "work".
+func (p Path) Child(id string) Path {
+	if p == "" {
+		return Path(id)
+	}
+	return Path(string(p) + "/" + id)
+}

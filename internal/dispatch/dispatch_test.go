@@ -28,6 +28,7 @@ type env struct {
 	chat        *chat.Service
 	tasks       *task.Service
 	runs        *run.Manager
+	bus         *bus.Bus
 	sub         *bus.Subscription
 	coordinator *fake.Provider
 	worker      *fake.Provider
@@ -52,6 +53,7 @@ func setup(t *testing.T, coordinator, worker []fake.Turn, extra ...tool.Tool) *e
 		chat:        chat.New(st, b),
 		tasks:       task.New(st, b),
 		runs:        run.New(run.Config{Log: log}, b),
+		bus:         b,
 		sub:         b.Subscribe(t.Context(), nil),
 		coordinator: fake.New(coordinator...),
 		worker:      fake.New(worker...),

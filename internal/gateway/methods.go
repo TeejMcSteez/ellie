@@ -128,6 +128,8 @@ func (g *Gateway) methodTable() map[string]Handler {
 		MethodRoutineUpdate: handle(g.routineUpdate),
 		MethodRoutineDelete: handle(g.routineDelete),
 		MethodRoutineRun:    handle(g.routineRun),
+
+		MethodDelegationList: handle(g.delegationList),
 	}
 }
 

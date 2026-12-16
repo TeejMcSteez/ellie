@@ -88,6 +88,7 @@ func New(cfg Config, deps Deps) (*Gateway, error) {
 		restartMax: restartMax,
 	}
 	g.methods = g.methodTable()
+	deps.Dispatch.Reach(below{g})
 	return g, nil
 }
 
@@ -109,8 +110,8 @@ func (g *Gateway) Instances() []string {
 }
 
 // Run recovers the tasks a previous process left behind, then runs agents,
-// routines and the mounted children until ctx ends. It returns once every
-// run, the routine scheduler and every child have stopped. A child that fails
+// routines and the mounted children, and follows the tasks it started on
+// gateways below, until ctx ends. It returns once all of them have stopped. A child that fails
 // is replaced; it never stops this gateway.
 func (g *Gateway) Run(ctx context.Context) error {
 	if err := g.deps.Dispatch.Recover(ctx); err != nil {
@@ -125,6 +126,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 		wg.Go(func() { g.supervise(ctx, c) })
 	}
 	wg.Go(func() { g.deps.Routines.Run(ctx) })
+	wg.Go(func() { g.deps.Dispatch.Watch(ctx) })
 	return g.deps.Runs.Run(ctx)
 }
 

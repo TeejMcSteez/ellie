@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"ellie/internal/agent"
 	"ellie/internal/bus"
@@ -68,6 +69,7 @@ type Config struct {
 	Agents      map[string]Agent // every agent; all but the coordinator run tasks
 	Tools       []tool.Tool      // tools other than the built-in ones
 	History     int              // main-conversation messages the coordinator reads; 0 means DefaultHistory
+	CatchUp     time.Duration    // how often Watch asks about delegated tasks; 0 means DefaultCatchUp
 	Log         *slog.Logger     // nil means slog.Default()
 }
 
@@ -93,8 +95,10 @@ type Dispatcher struct {
 	workers     []string // sorted
 	extra       []tool.Tool
 	history     int
+	catchUp     time.Duration
 	log         *slog.Logger
 	deps        Deps
+	gateways    Gateways // nil until Reach; then only read
 
 	mu   sync.Mutex
 	seen string // ID of the newest main-conversation message a coordinator run has read
@@ -109,11 +113,15 @@ func New(cfg Config, deps Deps) (*Dispatcher, error) {
 		agents:      make(map[string]Agent, len(cfg.Agents)),
 		extra:       cfg.Tools,
 		history:     cfg.History,
+		catchUp:     cfg.CatchUp,
 		log:         cfg.Log,
 		deps:        deps,
 	}
 	if d.history <= 0 {
 		d.history = DefaultHistory
+	}
+	if d.catchUp <= 0 {
+		d.catchUp = DefaultCatchUp
 	}
 	if d.log == nil {
 		d.log = slog.Default()
@@ -146,7 +154,7 @@ func New(cfg Config, deps Deps) (*Dispatcher, error) {
 		if name != d.coordinator {
 			taskID = "check"
 		}
-		if _, err := d.tools(a, taskID); err != nil {
+		if _, err := d.tools(context.Background(), a, taskID); err != nil {
 			return nil, fmt.Errorf("dispatch: agent %s: %w", name, err)
 		}
 	}
@@ -169,8 +177,13 @@ func (d *Dispatcher) Workers() []string {
 }
 
 // StartTask creates a task with its own thread for the named worker and
-// queues its run.
+// queues its run. An agent named with a gateway's path in front, such as
+// "work/researcher", runs the task on that gateway below this one; the task
+// returned is that gateway's.
 func (d *Dispatcher) StartTask(ctx context.Context, title, brief, agentName string) (task.Task, error) {
+	if i := strings.LastIndexByte(agentName, '/'); i >= 0 {
+		return d.delegate(ctx, agentName[:i], title, brief, agentName[i+1:])
+	}
 	if !slices.Contains(d.workers, agentName) {
 		return task.Task{}, protocol.Errorf(protocol.CodeBadRequest,
 			"no agent named %q runs tasks; the agents are %s", agentName, strings.Join(d.workers, ", "))
@@ -457,9 +470,16 @@ func (d *Dispatcher) report(ctx context.Context, t task.Task) {
 		author, outcome = chat.AuthorSystem, string(t.State)
 	}
 	d.post(ctx, t.ThreadID, author, t.Report)
-	d.post(ctx, "", chat.AuthorSystem, fmt.Sprintf("Task %q (%s) %s. Its report:\n\n%s", t.Title, t.ID, outcome, t.Report))
+	d.announce(ctx, t.Title, t.ID, outcome, t.Report)
+}
+
+// announce posts a note in the main conversation that a task finished, and
+// starts the coordinator so it can pass the report on. which names the task,
+// such as its ID.
+func (d *Dispatcher) announce(ctx context.Context, title, which, outcome, report string) {
+	d.post(ctx, "", chat.AuthorSystem, fmt.Sprintf("Task %q (%s) %s. Its report:\n\n%s", title, which, outcome, report))
 	if err := d.submit(d.coordinatorJob()); err != nil {
-		d.log.Warn("start the coordinator on a task report", "task_id", t.ID, "error", err)
+		d.log.Warn("start the coordinator on a task report", "task", which, "error", err)
 	}
 }
 
@@ -479,7 +499,7 @@ func (d *Dispatcher) input(ctx context.Context, a Agent, taskID string, history 
 	if err != nil {
 		return agent.Input{}, err
 	}
-	tools, err := d.tools(a, taskID)
+	tools, err := d.tools(ctx, a, taskID)
 	if err != nil {
 		return agent.Input{}, err
 	}
@@ -491,11 +511,17 @@ func (d *Dispatcher) input(ctx context.Context, a Agent, taskID string, history 
 }
 
 // tools returns an agent's tools for one run, with the built-in ones bound
-// to the run's task, or to the main conversation when taskID is "".
-func (d *Dispatcher) tools(a Agent, taskID string) ([]tool.Tool, error) {
+// to the run's task, or to the main conversation when taskID is "". The
+// coordinator's start_task offers the agents of the gateways below that are
+// up now as well as this gateway's.
+func (d *Dispatcher) tools(ctx context.Context, a Agent, taskID string) ([]tool.Tool, error) {
 	all := append([]tool.Tool{builtin.MemoryWrite(d)}, d.extra...)
 	if taskID == "" {
-		all = append(all, builtin.StartTask(taskTools{d}, d.workers))
+		agents := d.workers
+		if slices.Contains(a.Tools, builtin.NameStartTask) {
+			agents = append(slices.Clone(d.workers), d.remoteAgents(ctx)...)
+		}
+		all = append(all, builtin.StartTask(taskTools{d}, agents))
 	} else {
 		all = append(all, builtin.UpdateTask(taskTools{d}, taskID))
 	}
@@ -511,6 +537,9 @@ type taskTools struct{ d *Dispatcher }
 
 func (tt taskTools) StartTask(ctx context.Context, title, brief, agentName string) (string, error) {
 	t, err := tt.d.StartTask(ctx, title, brief, agentName)
+	if i := strings.LastIndexByte(agentName, '/'); i >= 0 && err == nil {
+		return fmt.Sprintf("%s on gateway %s", t.ID, agentName[:i]), nil
+	}
 	return t.ID, err
 }
 
