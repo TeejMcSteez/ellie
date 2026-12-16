@@ -16,4 +16,4 @@ jobs:
       - uses: golangci/golangci-lint-action@v8
         with:
           version: v2.14.0
-      - run: make fmt vet test
+      - run: make fmt vet test generated

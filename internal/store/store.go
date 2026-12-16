@@ -3,6 +3,10 @@
 // writes SQL, and it knows nothing of the packages that use it, so its row
 // types are plain data and its errors are ErrNotFound and ErrConflict.
 //
+// The schema is the goose migrations in migrations/, applied on Open. The
+// SQL is in queries/, from which sqlc generates the query package; the
+// store's methods turn its rows into the types here.
+//
 // A Store has one connection for writes, so writes never contend with each
 // other, and a small pool of read-only connections; with WAL, reads do not
 // wait for writes.
@@ -18,12 +22,14 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
-	"path"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/database"
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
+
+	"ellie/internal/store/query"
 )
 
 var (
@@ -36,6 +42,8 @@ var (
 // readConns is the size of the read-only connection pool.
 const readConns = 4
 
+//go:generate go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate
+
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
@@ -43,6 +51,8 @@ var migrationFS embed.FS
 type Store struct {
 	write *sql.DB
 	read  *sql.DB
+	w     *query.Queries // on write
+	r     *query.Queries // on read
 	now   func() time.Time
 }
 
@@ -65,6 +75,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if s.read, err = openDB(path, "_pragma=query_only(1)", readConns); err != nil {
 		return nil, errors.Join(err, write.Close())
 	}
+	s.w, s.r = query.New(s.write), query.New(s.read)
 	return s, nil
 }
 
@@ -90,84 +101,97 @@ func (s *Store) Close() error {
 	return errors.Join(s.read.Close(), s.write.Close())
 }
 
-// migration is one numbered SQL file.
-type migration struct {
-	version int
-	name    string
-	sql     string
-}
-
-// loadMigrations reads the embedded migrations in version order. File names
-// start with a version number and an underscore, such as 0001_core.sql, and
-// versions count up from 1 with no gaps, so version n is ms[n-1].
-func loadMigrations(fsys fs.FS) ([]migration, error) {
-	names, err := fs.Glob(fsys, "migrations/*.sql")
-	if err != nil {
-		return nil, err
-	}
-	var ms []migration
-	for _, name := range names { // Glob returns names in lexical order
-		base := path.Base(name)
-		num, _, ok := strings.Cut(base, "_")
-		version, err := strconv.Atoi(num)
-		if !ok || err != nil || version <= 0 {
-			return nil, fmt.Errorf("store: migration %s: name must start with a version number and _", base)
-		}
-		if want := len(ms) + 1; version != want {
-			return nil, fmt.Errorf("store: migration %s: want version %d, so that versions count up from 1", base, want)
-		}
-		data, err := fs.ReadFile(fsys, name)
-		if err != nil {
-			return nil, err
-		}
-		ms = append(ms, migration{version: version, name: base, sql: string(data)})
-	}
-	return ms, nil
-}
-
-// migrate applies, each in its own transaction, the migrations newer than
-// the database's version. It refuses a database written by a newer binary.
+// migrate brings the database up to the newest migration, each in its own
+// transaction, and refuses a database written by a newer binary.
 func (s *Store) migrate(ctx context.Context) error {
-	ms, err := loadMigrations(migrationFS)
+	versions, err := database.NewStore(database.DialectSQLite3, goose.DefaultTablename)
 	if err != nil {
-		return err
+		return fmt.Errorf("store: migrate: %w", err)
 	}
-	if _, err := s.write.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
-		version    INTEGER PRIMARY KEY,
-		applied_at INTEGER NOT NULL
-	)`); err != nil {
-		return fmt.Errorf("store: create schema_migrations: %w", err)
+	if err := s.adoptLegacyVersions(ctx, versions); err != nil {
+		return fmt.Errorf("store: adopt old schema versions: %w", err)
 	}
-	var current int
-	if err := s.write.QueryRowContext(ctx, `SELECT coalesce(max(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
+	fsys, err := fs.Sub(migrationFS, "migrations")
+	if err != nil {
+		return fmt.Errorf("store: migrate: %w", err)
+	}
+	p, err := goose.NewProvider(goose.DialectCustom, s.write, fsys,
+		goose.WithStore(versions), goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		return fmt.Errorf("store: migrate: %w", err)
+	}
+	current, newest, err := p.GetVersions(ctx)
+	if err != nil {
 		return fmt.Errorf("store: read schema version: %w", err)
 	}
-	if current > len(ms) {
-		return fmt.Errorf("store: database is at version %d but this binary knows only %d", current, len(ms))
+	if current > newest {
+		return fmt.Errorf("store: database is at version %d but this binary knows only %d", current, newest)
 	}
-	for _, m := range ms[current:] {
-		err := s.inTx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-				return err
-			}
-			_, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
-				m.version, s.now().UnixMilli())
-			return err
-		})
-		if err != nil {
-			return fmt.Errorf("store: migration %s: %w", m.name, err)
-		}
+	if _, err := p.Up(ctx); err != nil {
+		return fmt.Errorf("store: migrate: %w", err)
 	}
 	return nil
 }
 
-// inTx runs fn in a write transaction, committing if it returns nil.
-func (s *Store) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
+// adoptLegacyVersions moves a database made before migrations ran on goose
+// onto goose's version table. Such a database lists its versions in a
+// schema_migrations table, and they are the same files, so each one is
+// marked as applied in goose's table and the old table is dropped.
+func (s *Store) adoptLegacyVersions(ctx context.Context, versions database.Store) error {
+	var legacy bool
+	if err := s.write.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')`).
+		Scan(&legacy); err != nil {
+		return err
+	}
+	if !legacy {
+		return nil
+	}
 	tx, err := s.write.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if err := fn(tx); err != nil {
+	err = func() error {
+		rows, err := tx.QueryContext(ctx, `SELECT version FROM schema_migrations ORDER BY version`)
+		if err != nil {
+			return err
+		}
+		var applied []int64
+		for rows.Next() {
+			var v int64
+			if err := rows.Scan(&v); err != nil {
+				return errors.Join(err, rows.Close())
+			}
+			applied = append(applied, v)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		if err := versions.CreateVersionTable(ctx, tx); err != nil {
+			return err
+		}
+		// goose starts every table with version 0, meaning an empty schema.
+		for _, v := range append([]int64{0}, applied...) {
+			if err := versions.Insert(ctx, tx, database.InsertRequest{Version: v}); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `DROP TABLE schema_migrations`)
+		return err
+	}()
+	if err != nil {
+		return errors.Join(err, tx.Rollback())
+	}
+	return tx.Commit()
+}
+
+// inTx runs fn in a write transaction, committing if it returns nil.
+func (s *Store) inTx(ctx context.Context, fn func(*query.Queries) error) error {
+	tx, err := s.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(s.w.WithTx(tx)); err != nil {
 		return errors.Join(err, tx.Rollback())
 	}
 	return tx.Commit()
@@ -191,6 +215,14 @@ func (s *Store) stamp() time.Time { return s.now().UTC().Truncate(time.Milliseco
 func millis(t time.Time) int64 { return t.UnixMilli() }
 
 func fromMillis(ms int64) time.Time { return time.UnixMilli(ms).UTC() }
+
+// boolInt stores a bool as SQLite does, as 0 or 1.
+func boolInt(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
+}
 
 // nullString stores "" as NULL.
 func nullString(s string) sql.NullString { return sql.NullString{String: s, Valid: s != ""} }

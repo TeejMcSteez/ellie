@@ -5,8 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
+
+	"ellie/internal/store/query"
 )
 
 // Thread is a side conversation, rooted on a message or opened for a task.
@@ -54,9 +55,12 @@ func (p Page) limit() int {
 // CreateThread stores a new thread and returns it with its ID and time set.
 func (s *Store) CreateThread(ctx context.Context, title, rootMessageID string) (Thread, error) {
 	t := Thread{ID: newID("thr"), Title: title, RootMessageID: rootMessageID, CreatedAt: s.stamp()}
-	_, err := s.write.ExecContext(ctx,
-		`INSERT INTO threads (id, title, root_message_id, created_at) VALUES (?, ?, ?, ?)`,
-		t.ID, t.Title, nullString(t.RootMessageID), millis(t.CreatedAt))
+	err := s.w.CreateThread(ctx, query.CreateThreadParams{
+		ID:            t.ID,
+		Title:         t.Title,
+		RootMessageID: nullString(t.RootMessageID),
+		CreatedAt:     millis(t.CreatedAt),
+	})
 	if err != nil {
 		return Thread{}, fmt.Errorf("store: create thread: %w", err)
 	}
@@ -65,32 +69,32 @@ func (s *Store) CreateThread(ctx context.Context, title, rootMessageID string) (
 
 // Thread returns the thread with the given ID.
 func (s *Store) Thread(ctx context.Context, id string) (Thread, error) {
-	var (
-		t       Thread
-		root    sql.NullString
-		created int64
-	)
-	err := s.read.QueryRowContext(ctx,
-		`SELECT id, title, root_message_id, created_at FROM threads WHERE id = ?`, id).
-		Scan(&t.ID, &t.Title, &root, &created)
+	row, err := s.r.Thread(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Thread{}, fmt.Errorf("store: thread %s: %w", id, ErrNotFound)
 	}
 	if err != nil {
 		return Thread{}, fmt.Errorf("store: thread %s: %w", id, err)
 	}
-	t.RootMessageID = root.String
-	t.CreatedAt = fromMillis(created)
-	return t, nil
+	return Thread{
+		ID:            row.ID,
+		Title:         row.Title,
+		RootMessageID: row.RootMessageID.String,
+		CreatedAt:     fromMillis(row.CreatedAt),
+	}, nil
 }
 
 // AddMessage stores a new message and returns it with its ID and time set.
 // The thread, if any, must exist.
 func (s *Store) AddMessage(ctx context.Context, threadID, author, text string) (Message, error) {
 	m := Message{ID: newID("msg"), ThreadID: threadID, Author: author, Text: text, CreatedAt: s.stamp()}
-	_, err := s.write.ExecContext(ctx,
-		`INSERT INTO messages (id, thread_id, author, text, created_at) VALUES (?, ?, ?, ?, ?)`,
-		m.ID, nullString(m.ThreadID), m.Author, m.Text, millis(m.CreatedAt))
+	err := s.w.AddMessage(ctx, query.AddMessageParams{
+		ID:        m.ID,
+		ThreadID:  nullString(m.ThreadID),
+		Author:    m.Author,
+		Text:      m.Text,
+		CreatedAt: millis(m.CreatedAt),
+	})
 	if err != nil {
 		return Message{}, fmt.Errorf("store: add message: %w", err)
 	}
@@ -100,36 +104,24 @@ func (s *Store) AddMessage(ctx context.Context, threadID, author, text string) (
 // Messages returns a page of a conversation's messages in the order they
 // were added. threadID "" is the main conversation.
 func (s *Store) Messages(ctx context.Context, threadID string, page Page) ([]Message, error) {
-	// rowid gives insertion order; IDs are random and times can tie.
-	const query = `
-		SELECT id, thread_id, author, text, created_at FROM messages
-		WHERE thread_id IS ?
-		  AND (? = '' OR rowid < (SELECT rowid FROM messages WHERE id = ?))
-		ORDER BY rowid DESC
-		LIMIT ?`
-	rows, err := s.read.QueryContext(ctx, query, nullString(threadID), page.Before, page.Before, page.limit())
+	rows, err := s.r.Messages(ctx, query.MessagesParams{
+		ThreadID: nullString(threadID),
+		Before:   page.Before,
+		Lim:      int64(page.limit()),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("store: list messages: %w", err)
 	}
-	defer rows.Close()
-
+	// The query returns the newest first, so that LIMIT keeps the newest.
 	var ms []Message
-	for rows.Next() {
-		var (
-			m       Message
-			thread  sql.NullString
-			created int64
-		)
-		if err := rows.Scan(&m.ID, &thread, &m.Author, &m.Text, &created); err != nil {
-			return nil, fmt.Errorf("store: list messages: %w", err)
-		}
-		m.ThreadID = thread.String
-		m.CreatedAt = fromMillis(created)
-		ms = append(ms, m)
+	for i := len(rows) - 1; i >= 0; i-- {
+		ms = append(ms, Message{
+			ID:        rows[i].ID,
+			ThreadID:  rows[i].ThreadID.String,
+			Author:    rows[i].Author,
+			Text:      rows[i].Text,
+			CreatedAt: fromMillis(rows[i].CreatedAt),
+		})
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: list messages: %w", err)
-	}
-	slices.Reverse(ms)
 	return ms, nil
 }

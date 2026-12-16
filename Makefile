@@ -1,6 +1,6 @@
 # Every target here is also what CI runs. Run `make check` before sending a change.
 
-.PHONY: check fmt vet lint test build smoke
+.PHONY: check fmt vet lint test generated build smoke
 
 check: fmt vet lint test
 
@@ -15,6 +15,12 @@ lint:
 
 test:
 	go test -race -count=1 ./...
+
+# Fails if the Go code sqlc generates from internal/store's SQL is out of
+# date; `go generate ./internal/store` brings it up to date.
+SQLC = github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1
+generated:
+	cd internal/store && CGO_ENABLED=0 go run $(SQLC) diff
 
 build:
 	go build -o bin/ellie ./cmd/ellie

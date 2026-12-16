@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"ellie/internal/store/query"
 )
 
 // Task is a task's row. Which states exist and which moves between them are
@@ -51,10 +53,16 @@ func (s *Store) CreateTask(ctx context.Context, in NewTask) (Task, error) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	_, err := s.write.ExecContext(ctx, `
-		INSERT INTO tasks (id, title, brief, agent, thread_id, state, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Title, t.Brief, t.Agent, t.ThreadID, t.State, millis(now), millis(now))
+	err := s.w.CreateTask(ctx, query.CreateTaskParams{
+		ID:        t.ID,
+		Title:     t.Title,
+		Brief:     t.Brief,
+		Agent:     t.Agent,
+		ThreadID:  t.ThreadID,
+		State:     t.State,
+		CreatedAt: millis(now),
+		UpdatedAt: millis(now),
+	})
 	if err != nil {
 		return Task{}, fmt.Errorf("store: create task: %w", err)
 	}
@@ -63,85 +71,64 @@ func (s *Store) CreateTask(ctx context.Context, in NewTask) (Task, error) {
 
 // Task returns the task with the given ID, steps included.
 func (s *Store) Task(ctx context.Context, id string) (Task, error) {
+	// One transaction, so that the steps match the row.
 	tx, err := s.read.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return Task{}, fmt.Errorf("store: task %s: %w", id, err)
 	}
 	defer tx.Rollback() //nolint:errcheck // read-only; nothing to undo
-	return getTask(ctx, tx, id)
+	return getTask(ctx, s.r.WithTx(tx), id)
 }
 
-// querier is what getTask needs from *sql.DB and *sql.Tx.
-type querier interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}
-
-func getTask(ctx context.Context, q querier, id string) (Task, error) {
-	var (
-		t                Task
-		created, updated int64
-	)
-	err := q.QueryRowContext(ctx, `
-		SELECT id, title, brief, agent, thread_id, state, report, created_at, updated_at
-		FROM tasks WHERE id = ?`, id).
-		Scan(&t.ID, &t.Title, &t.Brief, &t.Agent, &t.ThreadID, &t.State, &t.Report, &created, &updated)
+func getTask(ctx context.Context, q *query.Queries, id string) (Task, error) {
+	row, err := q.Task(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Task{}, fmt.Errorf("store: task %s: %w", id, ErrNotFound)
 	}
 	if err != nil {
 		return Task{}, fmt.Errorf("store: task %s: %w", id, err)
 	}
-	t.CreatedAt, t.UpdatedAt = fromMillis(created), fromMillis(updated)
-
-	rows, err := q.QueryContext(ctx, `SELECT text, done FROM task_steps WHERE task_id = ? ORDER BY position`, id)
+	steps, err := q.TaskSteps(ctx, id)
 	if err != nil {
 		return Task{}, fmt.Errorf("store: steps of task %s: %w", id, err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var st Step
-		if err := rows.Scan(&st.Text, &st.Done); err != nil {
-			return Task{}, fmt.Errorf("store: steps of task %s: %w", id, err)
-		}
-		t.Steps = append(t.Steps, st)
+	t := Task{
+		ID:        row.ID,
+		Title:     row.Title,
+		Brief:     row.Brief,
+		Agent:     row.Agent,
+		ThreadID:  row.ThreadID,
+		State:     row.State,
+		Report:    row.Report,
+		CreatedAt: fromMillis(row.CreatedAt),
+		UpdatedAt: fromMillis(row.UpdatedAt),
 	}
-	if err := rows.Err(); err != nil {
-		return Task{}, fmt.Errorf("store: steps of task %s: %w", id, err)
+	for _, st := range steps {
+		t.Steps = append(t.Steps, Step{Text: st.Text, Done: st.Done != 0})
 	}
 	return t, nil
 }
 
 // TasksInState returns the tasks in the given state, oldest first.
 func (s *Store) TasksInState(ctx context.Context, state string) ([]Task, error) {
-	return s.tasks(ctx, `SELECT id FROM tasks WHERE state = ? ORDER BY created_at, rowid`, state)
+	ids, err := s.r.TaskIDsInState(ctx, state)
+	if err != nil {
+		return nil, fmt.Errorf("store: list tasks: %w", err)
+	}
+	return s.tasks(ctx, ids)
 }
 
 // RecentTasks returns up to limit tasks, the most recently changed first.
 func (s *Store) RecentTasks(ctx context.Context, limit int) ([]Task, error) {
-	return s.tasks(ctx, `SELECT id FROM tasks ORDER BY updated_at DESC, rowid DESC LIMIT ?`, limit)
-}
-
-// tasks runs query, which selects task IDs, and reads each task in order.
-func (s *Store) tasks(ctx context.Context, query string, args ...any) ([]Task, error) {
-	rows, err := s.read.QueryContext(ctx, query, args...)
+	ids, err := s.r.RecentTaskIDs(ctx, int64(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list tasks: %w", err)
 	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("store: list tasks: %w", err)
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: list tasks: %w", err)
-	}
-	rows.Close() // free the connection before reading each task
+	return s.tasks(ctx, ids)
+}
 
+// tasks reads each task in ids, in order.
+func (s *Store) tasks(ctx context.Context, ids []string) ([]Task, error) {
 	tasks := make([]Task, 0, len(ids))
 	for _, id := range ids {
 		t, err := s.Task(ctx, id)
@@ -157,32 +144,33 @@ func (s *Store) tasks(ctx context.Context, query string, args ...any) ([]Task, e
 // ErrConflict if it is no longer in from. This lets two callers race to move
 // the same task without one silently undoing the other.
 func (s *Store) SetTaskState(ctx context.Context, id, from, to string) (Task, error) {
-	return s.setState(ctx, id, from, to, `UPDATE tasks SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
-		to, millis(s.stamp()), id, from)
+	return s.setState(ctx, id, from, to, func(q *query.Queries, now int64) (int64, error) {
+		return q.SetTaskState(ctx, query.SetTaskStateParams{To: to, UpdatedAt: now, ID: id, From: from})
+	})
 }
 
 // FinishTask is SetTaskState that also sets the task's final report, in
 // the same write.
 func (s *Store) FinishTask(ctx context.Context, id, from, to, report string) (Task, error) {
-	return s.setState(ctx, id, from, to, `UPDATE tasks SET state = ?, report = ?, updated_at = ? WHERE id = ? AND state = ?`,
-		to, report, millis(s.stamp()), id, from)
+	return s.setState(ctx, id, from, to, func(q *query.Queries, now int64) (int64, error) {
+		return q.FinishTask(ctx, query.FinishTaskParams{To: to, Report: report, UpdatedAt: now, ID: id, From: from})
+	})
 }
 
-// setState runs update, which changes the task only if it is in from, and
-// returns the task as it stands afterwards.
-func (s *Store) setState(ctx context.Context, id, from, to, update string, args ...any) (Task, error) {
+// setState runs update, which changes the task only if it is in from and
+// says how many rows it changed, and returns the task as it stands
+// afterwards.
+func (s *Store) setState(ctx context.Context, id, from, to string, update func(q *query.Queries, now int64) (int64, error)) (Task, error) {
 	var t Task
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, update, args...)
+	err := s.inTx(ctx, func(q *query.Queries) error {
+		n, err := update(q, millis(s.stamp()))
 		if err != nil {
 			return fmt.Errorf("store: task %s to %s: %w", id, to, err)
 		}
-		if t, err = getTask(ctx, tx, id); err != nil {
+		if t, err = getTask(ctx, q, id); err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err != nil {
-			return err
-		} else if n == 0 {
+		if n == 0 {
 			return fmt.Errorf("store: task %s is %s, not %s: %w", id, t.State, from, ErrConflict)
 		}
 		return nil
@@ -195,39 +183,36 @@ func (s *Store) setState(ctx context.Context, id, from, to, update string, args 
 
 // SetTaskSteps replaces a task's steps.
 func (s *Store) SetTaskSteps(ctx context.Context, id string, steps []Step) (Task, error) {
-	return s.updateTask(ctx, id, func(tx *sql.Tx, now int64) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM task_steps WHERE task_id = ?`, id); err != nil {
+	return s.updateTask(ctx, id, func(q *query.Queries, now int64) error {
+		if err := q.DeleteTaskSteps(ctx, id); err != nil {
 			return err
 		}
 		for i, st := range steps {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO task_steps (task_id, position, text, done) VALUES (?, ?, ?, ?)`,
-				id, i, st.Text, st.Done); err != nil {
+			err := q.AddTaskStep(ctx, query.AddTaskStepParams{TaskID: id, Position: int64(i), Text: st.Text, Done: boolInt(st.Done)})
+			if err != nil {
 				return err
 			}
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE tasks SET updated_at = ? WHERE id = ?`, now, id)
-		return err
+		return q.TouchTask(ctx, query.TouchTaskParams{UpdatedAt: now, ID: id})
 	})
 }
 
 // updateTask runs change in a transaction after checking that the task
 // exists, and returns the task as it stands afterwards.
-func (s *Store) updateTask(ctx context.Context, id string, change func(tx *sql.Tx, now int64) error) (Task, error) {
+func (s *Store) updateTask(ctx context.Context, id string, change func(q *query.Queries, now int64) error) (Task, error) {
 	var t Task
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		var exists bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tasks WHERE id = ?)`, id).Scan(&exists); err != nil {
+	err := s.inTx(ctx, func(q *query.Queries) error {
+		exists, err := q.TaskExists(ctx, id)
+		if err != nil {
 			return err
 		}
 		if !exists {
 			return fmt.Errorf("store: task %s: %w", id, ErrNotFound)
 		}
-		if err := change(tx, millis(s.stamp())); err != nil {
+		if err := change(q, millis(s.stamp())); err != nil {
 			return fmt.Errorf("store: update task %s: %w", id, err)
 		}
-		var err error
-		t, err = getTask(ctx, tx, id)
+		t, err = getTask(ctx, q, id)
 		return err
 	})
 	if err != nil {

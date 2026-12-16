@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"ellie/internal/store/query"
 )
 
 // Routine is a routine's row. What a schedule means is decided by the
@@ -29,10 +31,17 @@ func (s *Store) CreateRoutine(ctx context.Context, r Routine) (Routine, error) {
 	now := s.stamp()
 	r.ID, r.LastTaskID, r.CreatedAt, r.UpdatedAt = newID("rtn"), "", now, now
 	r.Since = r.Since.UTC().Truncate(time.Millisecond)
-	_, err := s.write.ExecContext(ctx, `
-		INSERT INTO routines (id, name, schedule, prompt, agent, enabled, since, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.ID, r.Name, r.Schedule, r.Prompt, r.Agent, r.Enabled, millis(r.Since), millis(now), millis(now))
+	err := s.w.CreateRoutine(ctx, query.CreateRoutineParams{
+		ID:        r.ID,
+		Name:      r.Name,
+		Schedule:  r.Schedule,
+		Prompt:    r.Prompt,
+		Agent:     r.Agent,
+		Enabled:   boolInt(r.Enabled),
+		Since:     millis(r.Since),
+		CreatedAt: millis(now),
+		UpdatedAt: millis(now),
+	})
 	if err != nil {
 		return Routine{}, fmt.Errorf("store: create routine: %w", err)
 	}
@@ -42,18 +51,21 @@ func (s *Store) CreateRoutine(ctx context.Context, r Routine) (Routine, error) {
 // UpdateRoutine replaces every field of the routine with r's ID but its
 // creation time, and returns it as stored.
 func (s *Store) UpdateRoutine(ctx context.Context, r Routine) (Routine, error) {
-	now := s.stamp()
-	res, err := s.write.ExecContext(ctx, `
-		UPDATE routines SET name = ?, schedule = ?, prompt = ?, agent = ?, enabled = ?, since = ?,
-			last_task_id = ?, updated_at = ?
-		WHERE id = ?`,
-		r.Name, r.Schedule, r.Prompt, r.Agent, r.Enabled, millis(r.Since), nullString(r.LastTaskID), millis(now), r.ID)
+	n, err := s.w.UpdateRoutine(ctx, query.UpdateRoutineParams{
+		Name:       r.Name,
+		Schedule:   r.Schedule,
+		Prompt:     r.Prompt,
+		Agent:      r.Agent,
+		Enabled:    boolInt(r.Enabled),
+		Since:      millis(r.Since),
+		LastTaskID: nullString(r.LastTaskID),
+		UpdatedAt:  millis(s.stamp()),
+		ID:         r.ID,
+	})
 	if err != nil {
 		return Routine{}, fmt.Errorf("store: update routine %s: %w", r.ID, err)
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return Routine{}, fmt.Errorf("store: update routine %s: %w", r.ID, err)
-	} else if n == 0 {
+	if n == 0 {
 		return Routine{}, fmt.Errorf("store: routine %s: %w", r.ID, ErrNotFound)
 	}
 	return s.Routine(ctx, r.ID)
@@ -61,13 +73,11 @@ func (s *Store) UpdateRoutine(ctx context.Context, r Routine) (Routine, error) {
 
 // DeleteRoutine removes a routine. The tasks it started stay.
 func (s *Store) DeleteRoutine(ctx context.Context, id string) error {
-	res, err := s.write.ExecContext(ctx, `DELETE FROM routines WHERE id = ?`, id)
+	n, err := s.w.DeleteRoutine(ctx, id)
 	if err != nil {
 		return fmt.Errorf("store: delete routine %s: %w", id, err)
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return fmt.Errorf("store: delete routine %s: %w", id, err)
-	} else if n == 0 {
+	if n == 0 {
 		return fmt.Errorf("store: routine %s: %w", id, ErrNotFound)
 	}
 	return nil
@@ -75,48 +85,40 @@ func (s *Store) DeleteRoutine(ctx context.Context, id string) error {
 
 // Routine returns the routine with the given ID.
 func (s *Store) Routine(ctx context.Context, id string) (Routine, error) {
-	r, err := scanRoutine(s.read.QueryRowContext(ctx, routineColumns+` WHERE id = ?`, id))
+	row, err := s.r.Routine(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Routine{}, fmt.Errorf("store: routine %s: %w", id, ErrNotFound)
 	}
 	if err != nil {
 		return Routine{}, fmt.Errorf("store: routine %s: %w", id, err)
 	}
-	return r, nil
+	return routine(row), nil
 }
 
 // Routines returns every routine, oldest first.
 func (s *Store) Routines(ctx context.Context) ([]Routine, error) {
-	rows, err := s.read.QueryContext(ctx, routineColumns+` ORDER BY created_at, rowid`)
+	rows, err := s.r.Routines(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("store: list routines: %w", err)
 	}
-	defer rows.Close()
 	var out []Routine
-	for rows.Next() {
-		r, err := scanRoutine(rows)
-		if err != nil {
-			return nil, fmt.Errorf("store: list routines: %w", err)
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: list routines: %w", err)
+	for _, row := range rows {
+		out = append(out, routine(row))
 	}
 	return out, nil
 }
 
-const routineColumns = `SELECT id, name, schedule, prompt, agent, enabled, since, last_task_id, created_at, updated_at FROM routines`
-
-// scanRoutine reads one row selected with routineColumns.
-func scanRoutine(row interface{ Scan(...any) error }) (Routine, error) {
-	var (
-		r                       Routine
-		since, created, updated int64
-		lastTask                sql.NullString
-	)
-	err := row.Scan(&r.ID, &r.Name, &r.Schedule, &r.Prompt, &r.Agent, &r.Enabled, &since, &lastTask, &created, &updated)
-	r.Since, r.CreatedAt, r.UpdatedAt = fromMillis(since), fromMillis(created), fromMillis(updated)
-	r.LastTaskID = lastTask.String
-	return r, err
+func routine(row query.Routine) Routine {
+	return Routine{
+		ID:         row.ID,
+		Name:       row.Name,
+		Schedule:   row.Schedule,
+		Prompt:     row.Prompt,
+		Agent:      row.Agent,
+		Enabled:    row.Enabled != 0,
+		Since:      fromMillis(row.Since),
+		LastTaskID: row.LastTaskID.String,
+		CreatedAt:  fromMillis(row.CreatedAt),
+		UpdatedAt:  fromMillis(row.UpdatedAt),
+	}
 }

@@ -1,0 +1,12 @@
+# sqlc turns the queries in queries/ into the Go code in query/, checked
+# against the schema the migrations build. Run `go generate ./internal/store`
+# after changing either.
+version: "2"
+sql:
+  - engine: sqlite
+    schema: migrations
+    queries: queries
+    gen:
+      go:
+        package: query
+        out: query

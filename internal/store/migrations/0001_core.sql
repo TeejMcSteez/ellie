@@ -1,6 +1,7 @@
 -- Conversations, tasks and the transcripts of their runs.
 -- Times are Unix milliseconds in UTC.
 
+-- +goose Up
 CREATE TABLE threads (
     id              TEXT PRIMARY KEY,
     title           TEXT NOT NULL,
@@ -50,3 +51,10 @@ CREATE TABLE transcript_entries (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (task_id, seq)
 );
+
+-- +goose Down
+DROP TABLE transcript_entries;
+DROP TABLE task_steps;
+DROP TABLE tasks;
+DROP TABLE messages;
+DROP TABLE threads;

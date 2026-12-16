@@ -45,3 +45,9 @@ After changing `web/src`, run `go generate ./web` to rebuild the embedded
 bundle; a test fails if you forget. `make smoke` drives the UI in jsdom and
 needs Node. New packages go in `internal/archtest/rules.go` with the packages
 they may import. See [web/README.md](web/README.md) for the UI.
+
+The database schema is the numbered goose migrations in
+`internal/store/migrations`; add a new file for each change rather than
+editing an old one. Queries live in `internal/store/queries`. After changing
+either, run `go generate ./internal/store` to regenerate `internal/store/query`
+with sqlc; `make generated` fails if you forget.

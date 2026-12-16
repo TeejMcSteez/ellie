@@ -2,11 +2,14 @@ package store
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
 	"path/filepath"
 	"strings"
 	"testing"
-	"testing/fstest"
 	"time"
+
+	"github.com/pressly/goose/v3"
 )
 
 // testTime is the clock of every store opened by openTest.
@@ -29,30 +32,40 @@ func openTest(t *testing.T) *Store {
 	return s
 }
 
-func schemaVersion(t *testing.T, s *Store) (version, rows int) {
+// schemaVersion returns the newest applied migration and how many are
+// applied, as goose records them.
+func schemaVersion(t *testing.T, s *Store) (version, applied int) {
 	t.Helper()
 	err := s.read.QueryRowContext(t.Context(),
-		`SELECT coalesce(max(version), 0), count(*) FROM schema_migrations`).Scan(&version, &rows)
+		`SELECT coalesce(max(version_id), 0), count(*) FROM goose_db_version WHERE version_id > 0`).
+		Scan(&version, &applied)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return version, rows
+	return version, applied
+}
+
+// migrationCount is how many migrations the binary has.
+func migrationCount(t *testing.T) int {
+	t.Helper()
+	names, err := fs.Glob(migrationFS, "migrations/*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(names)
 }
 
 func TestOpenMigratesAndReopens(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "ellie.db")
-	ms, err := loadMigrations(migrationFS)
-	if err != nil {
-		t.Fatal(err)
-	}
+	want := migrationCount(t)
 
 	s, err := Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, n := schemaVersion(t, s); v != len(ms) || n != len(ms) {
-		t.Errorf("after first open: version %d with %d rows, want %d", v, n, len(ms))
+	if v, n := schemaVersion(t, s); v != want || n != want {
+		t.Errorf("after first open: version %d with %d applied, want %d", v, n, want)
 	}
 	if _, err := s.AddMessage(ctx, "", "user", "hello"); err != nil {
 		t.Fatal(err)
@@ -70,8 +83,8 @@ func TestOpenMigratesAndReopens(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	if v, n := schemaVersion(t, s); v != len(ms) || n != len(ms) {
-		t.Errorf("after reopen: version %d with %d rows, want %d", v, n, len(ms))
+	if v, n := schemaVersion(t, s); v != want || n != want {
+		t.Errorf("after reopen: version %d with %d applied, want %d", v, n, want)
 	}
 	got, err := s.Messages(ctx, "", Page{})
 	if err != nil || len(got) != 1 {
@@ -86,7 +99,7 @@ func TestOpenRefusesNewerDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.write.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (9999, 0)`); err != nil {
+	if _, err := s.write.ExecContext(ctx, `INSERT INTO goose_db_version (version_id, is_applied) VALUES (9999, 1)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -100,6 +113,93 @@ func TestOpenRefusesNewerDatabase(t *testing.T) {
 	}
 }
 
+// TestOpenAdoptsLegacyVersions opens databases made before migrations ran
+// on goose, which list their versions in schema_migrations.
+func TestOpenAdoptsLegacyVersions(t *testing.T) {
+	// The binaries that wrote schema_migrations knew migrations 1 to 5, so
+	// a database can be left at any of those versions.
+	const oldest, newest = 1, 5
+	all := migrationCount(t)
+	for applied := oldest; applied <= newest; applied++ {
+		t.Run(fmt.Sprintf("at version %d", applied), func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "ellie.db")
+			makeLegacy(t, path, applied)
+
+			s, err := Open(ctx, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := s.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if v, n := schemaVersion(t, s); v != all || n != all {
+				t.Errorf("version %d with %d applied, want %d", v, n, all)
+			}
+			var legacy bool
+			if err := s.read.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'schema_migrations')`).Scan(&legacy); err != nil {
+				t.Fatal(err)
+			}
+			if legacy {
+				t.Error("schema_migrations is still there")
+			}
+			got, err := s.Messages(ctx, "", Page{})
+			if err != nil || len(got) != 1 || got[0].Text != "from before" {
+				t.Errorf("messages = %v, %v; want the old one", got, err)
+			}
+			if _, err := s.CreateRoutine(ctx, Routine{Name: "r", Schedule: "daily 09:00"}); err != nil {
+				t.Errorf("CreateRoutine() after adopting: %v", err)
+			}
+		})
+	}
+}
+
+// makeLegacy builds at path the database an old binary would have left
+// after running the first n migrations: their tables, one message, and
+// their versions in schema_migrations rather than goose's table.
+func makeLegacy(t *testing.T, path string, n int) {
+	t.Helper()
+	ctx := t.Context()
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	fsys, err := fs.Sub(migrationFS, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := goose.NewProvider(goose.DialectSQLite3, s.write, fsys, goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.DownTo(ctx, int64(n)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddMessage(ctx, "", "user", "from before"); err != nil {
+		t.Fatal(err)
+	}
+	stmts := []string{
+		`DROP TABLE goose_db_version`,
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)`,
+	}
+	for v := 1; v <= n; v++ {
+		stmts = append(stmts, fmt.Sprintf(`INSERT INTO schema_migrations VALUES (%d, 0)`, v))
+	}
+	for _, q := range stmts {
+		if _, err := s.write.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestOpenFailsOnBadPath(t *testing.T) {
 	dir := t.TempDir()
 	for _, path := range []string{
@@ -109,47 +209,6 @@ func TestOpenFailsOnBadPath(t *testing.T) {
 		if s, err := Open(context.Background(), path); err == nil {
 			t.Errorf("Open(%q) succeeded; Close: %v", path, s.Close())
 		}
-	}
-}
-
-func TestLoadMigrations(t *testing.T) {
-	file := func(sql string) *fstest.MapFile { return &fstest.MapFile{Data: []byte(sql)} }
-	tests := []struct {
-		name     string
-		fsys     fstest.MapFS
-		versions []int
-		wantErr  bool
-	}{
-		{
-			name:     "in order",
-			fsys:     fstest.MapFS{"migrations/0002_b.sql": file("B"), "migrations/0001_a.sql": file("A")},
-			versions: []int{1, 2},
-		},
-		{name: "none", fsys: fstest.MapFS{}},
-		{name: "no number", fsys: fstest.MapFS{"migrations/core.sql": file("A")}, wantErr: true},
-		{name: "zero", fsys: fstest.MapFS{"migrations/0000_a.sql": file("A")}, wantErr: true},
-		{name: "gap", fsys: fstest.MapFS{"migrations/0001_a.sql": file("A"), "migrations/0003_c.sql": file("C")}, wantErr: true},
-		{name: "not starting at one", fsys: fstest.MapFS{"migrations/0002_b.sql": file("B")}, wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ms, err := loadMigrations(tt.fsys)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("loadMigrations() error = %v, want error: %v", err, tt.wantErr)
-			}
-			var versions []int
-			for _, m := range ms {
-				versions = append(versions, m.version)
-			}
-			if len(versions) != len(tt.versions) {
-				t.Fatalf("versions = %v, want %v", versions, tt.versions)
-			}
-			for i := range versions {
-				if versions[i] != tt.versions[i] {
-					t.Errorf("versions = %v, want %v", versions, tt.versions)
-				}
-			}
-		})
 	}
 }
 
