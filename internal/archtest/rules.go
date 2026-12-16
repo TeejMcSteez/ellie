@@ -25,12 +25,14 @@ var ModuleRules = Rules{
 
 	"internal/bus": {"internal/protocol"},
 
-	"internal/provider/anthropic": {"internal/provider"},
-	"internal/provider/fake":      {"internal/provider"},
-	"internal/provider/ollama":    {"internal/provider"},
-	"internal/provider/openai":    {"internal/provider"},
-	"internal/tool/builtin":       {"internal/tool"},
-	"internal/agent":              {"internal/provider", "internal/tool"},
+	"internal/provider/wire":         {"internal/provider"},
+	"internal/provider/anthropic":    {"internal/provider", "internal/provider/wire"},
+	"internal/provider/ollama":       {"internal/provider", "internal/provider/wire"},
+	"internal/provider/openai":       {"internal/provider", "internal/provider/wire"},
+	"internal/provider/fake":         {"internal/provider"},
+	"internal/provider/providertest": {"internal/provider"},
+	"internal/tool/builtin":          {"internal/tool"},
+	"internal/agent":                 {"internal/provider", "internal/tool"},
 
 	"internal/run": {"internal/agent", "internal/bus", "internal/protocol", "internal/provider", "internal/tool"},
 

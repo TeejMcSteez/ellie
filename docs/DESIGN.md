@@ -310,12 +310,20 @@ type Request struct {
     MaxTokens int
 }
 
+type Message struct {
+    Role  Role   // user or assistant; tool results go back as user
+    Parts []Part // each part is text, a tool call or a tool result
+}
+
 type Delta struct {
     Text     string
     ToolCall *ToolCall  // complete call with parsed arguments
     Stop     StopReason // set on the last delta
     Usage    *Usage
 }
+
+// Error is an API error: HTTP status (0 inside a stream), whether a retry may work, and the API's message.
+type Error struct { Status int; Retryable bool; Message string }
 ```
 
 v1 ships three implementations over `net/http`:
@@ -326,7 +334,9 @@ v1 ships three implementations over `net/http`:
 | `openai` | Chat Completions | server-sent events | OpenAI and any server with an OpenAI-compatible endpoint (vLLM, LM Studio and others) |
 | `ollama` | Ollama `/api/chat` | newline-delimited JSON | a local or remote Ollama server, with no API key |
 
-All three translate the shared `Message` and `ToolCall` types to and from their wire formats in one file each. `provider` imports no other internal package, so it can be tested and reused on its own.
+All three translate the shared `Message` and `ToolCall` types to and from their wire formats in one file each. The HTTP plumbing they share (posting JSON, mapping error responses to `*provider.Error`, reading server-sent events and newline-delimited JSON) lives in `provider/wire`, which knows no vendor's format. `provider` imports no other internal package, so it can be tested and reused on its own.
+
+`providertest.Run` is the contract: nine scenarios (text, one and two tool calls, max tokens, rate limit, bad request, an error inside the stream, a truncated stream, and a server that hangs) plus cancellation and breaking out of the loop early. Each HTTP provider passes it against fixtures in its `testdata` folder, written by hand from the API's published stream format, and has a golden test of the request body it sends. The `fake` provider passes the same contract, so agent tests built on it behave like the real thing.
 
 ### Routines (`internal/routine`)
 
@@ -371,7 +381,9 @@ internal/
     anthropic/         Messages API over HTTP
     openai/            OpenAI-compatible Chat Completions over HTTP
     ollama/            Ollama native chat API over HTTP
+    wire/              shared HTTP plumbing: JSON posts, error mapping, SSE and NDJSON readers
     fake/              scripted provider for tests
+    providertest/      contract suite every Provider must pass
   tool/                Tool interface, Func helper, registry, approval gate
     builtin/           reply, start_task, memory_*, http_fetch, ...
   agent/               Runner interface and the built-in Loop
@@ -526,7 +538,7 @@ Each stage is one pull request with tests, and leaves `main` building and runnab
 | 0. Skeleton | `go.mod`, `cmd/ellie` that starts and stops cleanly, Makefile, CI (fmt, vet, staticcheck, race tests), golangci config with dependency rules, this document | CI green; dependency test fails on a deliberate bad import |
 | 1. Protocol and bus | `protocol` types and validation, `bus` with bounded subscribers | Round-trip tests for every frame; slow-subscriber test shows drops without blocking |
 | 2. Store | SQLite, migrations, repositories for messages, threads, tasks, transcripts | Tests on a temp database; migration from empty and re-run |
-| 3. Providers | `Provider`, `fake`, `anthropic`, `openai`, `ollama`, `providertest` contract suite | The contract suite passes on all four against recorded HTTP fixtures |
+| 3. Providers | `Provider`, `fake`, `anthropic`, `openai`, `ollama`, `providertest` contract suite | The contract suite passes on all four; HTTP providers run against hand-written fixtures in each API's published stream format |
 | 4. Tools and agent loop | `Tool`, `Func`, registry, approval gate, `agent.Loop`, `agenttest` | Scripted runs: multi-turn tool use, max turns, cancellation mid-stream, tool error, approval pause |
 | 5. Gateway core | Method router, `chat`, `task`, `run.Manager`, coordinator and worker wiring, memory | In-process test: send a message, coordinator starts a task, worker finishes, reply appears |
 | 6. Server and CLI | HTTP and WebSocket transport, auth, `/rpc`, `ellie chat` and `ellie tasks` commands | End-to-end test over a real socket with the fake provider |

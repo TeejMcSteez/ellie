@@ -1,0 +1,20 @@
+{
+  "model": "test-model",
+  "stream": true,
+  "options": {"num_predict": 256},
+  "messages": [
+    {"role": "system", "content": "You are terse."},
+    {"role": "user", "content": "Weather in Paris?"},
+    {"role": "assistant", "content": "Let me check.", "tool_calls": [
+      {"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}
+    ]},
+    {"role": "tool", "content": "18C, sunny", "tool_name": "get_weather"}
+  ],
+  "tools": [
+    {"type": "function", "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+    }}
+  ]
+}

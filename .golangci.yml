@@ -17,6 +17,9 @@ linters:
         # A failed iteration is reported by Rows.Err, which callers check;
         # Close after it only releases the connection.
         - (*database/sql.Rows).Close
+        # Closing an HTTP response body after reading it only frees the
+        # connection; there is nothing to do if it fails.
+        - (io.ReadCloser).Close
     revive:
       rules:
         - name: exported
@@ -24,6 +27,10 @@ linters:
         - name: var-naming
         - name: indent-error-flow
         - name: unused-parameter
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
 
 formatters:
   enable:
