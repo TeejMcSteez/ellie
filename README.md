@@ -37,6 +37,10 @@ ellie chat "Find me a dentist open on Saturdays."
 ellie tasks
 ```
 
+Or open http://127.0.0.1:7420 in a browser and paste the setup token there.
+A setup token works once, so if `ellie login` used it, paste the `token` from
+`~/.ellie/cli.json` instead, or restart with `ellie serve -setup` for a new one.
+
 Everything the commands do is also plain JSON over HTTP, so you can use curl
 with the token that `ellie login` saved in `~/.ellie/cli.json`:
 
@@ -56,6 +60,12 @@ You need Go (the version in `go.mod` or newer) and
 make check   # gofmt, go vet, golangci-lint, race tests
 make build   # bin/ellie
 ```
+
+The web UI lives in `web/` (see `web/README.md`). After changing anything in
+`web/src`, rebuild the embedded bundle with `go generate ./web`; a test fails
+if you forget. The bundle is built with esbuild's Go library, so this needs no
+Node. `make smoke` is an optional end-to-end check of the UI in jsdom, and it
+does need Node and npm.
 
 The package dependency rules from the design are enforced by a test in
 `internal/archtest`. When you create a package, add it to

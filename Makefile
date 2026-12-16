@@ -1,6 +1,6 @@
 # Every target here is also what CI runs. Run `make check` before sending a change.
 
-.PHONY: check fmt vet lint test build
+.PHONY: check fmt vet lint test build smoke
 
 check: fmt vet lint test
 
@@ -18,3 +18,8 @@ test:
 
 build:
 	go build -o bin/ellie ./cmd/ellie
+
+# Optional, needs Node and npm: drives the built UI in jsdom against a real
+# gateway with a stub model server.
+smoke: build
+	cd web/smoke && npm ci --no-audit --no-fund && node smoke.mjs ../../bin/ellie "$$(mktemp -d)"

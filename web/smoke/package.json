@@ -1,0 +1,9 @@
+{
+  "name": "ellie-ui-smoke",
+  "private": true,
+  "description": "Drives the built UI in jsdom against a real `ellie serve`. Run with `make smoke` from the repository root.",
+  "type": "module",
+  "devDependencies": {
+    "jsdom": "26.1.0"
+  }
+}

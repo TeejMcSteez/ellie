@@ -24,6 +24,7 @@ import (
 	"ellie/internal/server"
 	"ellie/internal/store"
 	"ellie/internal/task"
+	"ellie/web"
 )
 
 // app is one gateway with everything it needs, listening but not yet running.
@@ -116,7 +117,7 @@ func (a *app) build(ctx context.Context, cfg config.Config, providers map[string
 	}
 	a.server, err = server.New(
 		server.Config{GatewayID: cfg.ID, SetupToken: a.setupToken, Log: log},
-		server.Deps{Gateway: a.gateway, Tokens: a.store},
+		server.Deps{Gateway: a.gateway, Tokens: a.store, Assets: web.Assets()},
 	)
 	if err != nil {
 		return err

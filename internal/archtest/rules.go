@@ -22,6 +22,7 @@ var ModuleRules = Rules{
 	"internal/store":    {},
 	"internal/tool":     {},
 	"web":               {},
+	"web/build":         {},
 
 	"internal/bus": {"internal/protocol"},
 

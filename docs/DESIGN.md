@@ -112,7 +112,7 @@ sequenceDiagram
   participant P as model provider
   participant W as child gateway "work"
   participant T as worker run (in work)
-  U->>R: req chat.send {target "", text, idempotencyKey}
+  U->>R: req chat.send {target "", text}
   R-->>U: res {messageId}
   R-->>U: event message.created
   R->>C: start run on the main-chat session
@@ -170,7 +170,7 @@ type Error struct {
 }
 ```
 
-Signing in happens on the HTTP request that opens a connection (see Authentication). The first frame on a connection is a `connect` request carrying the protocol version; the answer carries the gateway's ID, and from stage 8 its instance ID and its descendants'. No other request is answered before it. After it, requests run concurrently (up to 16 at a time per connection) and are answered as they finish, and every event the gateway publishes is sent. A frame that is not a valid request closes the connection. The same method dispatch is also exposed as `POST /rpc` so it can be driven with `curl`: the body is `{method, target, params}`, and the answer is `{result}` or `{error}` with the HTTP status for its code. Methods with side effects will take an `idempotencyKey` from stage 7, when the web UI starts retrying after a reconnect.
+Signing in happens on the HTTP request that opens a connection (see Authentication). The first frame on a connection is a `connect` request carrying the protocol version; the answer carries the gateway's ID, and from stage 8 its instance ID and its descendants'. No other request is answered before it. After it, requests run concurrently (up to 16 at a time per connection) and are answered as they finish, and every event the gateway publishes is sent. A frame that is not a valid request closes the connection. The same method dispatch is also exposed as `POST /rpc` so it can be driven with `curl`: the body is `{method, target, params}`, and the answer is `{result}` or `{error}` with the HTTP status for its code. A call is never resent: if the connection drops before its answer comes, the client reports the call as failed, because the gateway may already have acted on it. After reconnecting, the web UI reloads what it shows, since events published while it was away are lost. A client that never resends needs no idempotency keys, so the keys planned earlier were dropped in stage 7.
 
 ### Gateway (`internal/gateway`)
 
@@ -196,7 +196,7 @@ func (g *Gateway) Events(ctx context.Context) (<-chan protocol.Event, error)
 
 `remote.Client` dials a child's WebSocket, authenticates as `parent`, and implements `Peer`. Because local and remote children share one interface, the router has no special cases. `Peer` and `Mount` arrive with child gateways in stage 8; until then a request with a non-empty target is `not_found`.
 
-The methods are listed in one table in `gateway/methods.go`, each with typed params and result: `gateway.info`, `chat.send`, `chat.list`, `thread.get`, `task.list`, `task.get` (with its transcript), `task.create`, `task.cancel`, `run.approve`, `run.deny`, `memory.get` and `memory.set`. Params are decoded strictly, so an unknown field is a `bad_request` rather than silently ignored. `chat.send` posts to the main conversation only; replying inside a task's thread comes with `message_task`.
+The methods are listed in one table in `gateway/methods.go`, each with typed params and result: `gateway.info`, `chat.send`, `chat.list`, `thread.get`, `task.list`, `task.get` (with its transcript), `task.create`, `task.cancel`, `run.pending` (the tool calls waiting for a decision, so a page opened later still shows them), `run.approve`, `run.deny`, `memory.get` and `memory.set`. Params are decoded strictly, so an unknown field is a `bad_request` rather than silently ignored. `chat.send` posts to the main conversation only; replying inside a task's thread comes with `message_task`.
 
 ### Chat and threads (`internal/chat`)
 
@@ -330,7 +330,7 @@ func (g *Gate) Wait(ctx context.Context, callID string) (approved bool, err erro
 func (g *Gate) Decide(callID string, approve bool) error
 ```
 
-When a tool has `NeedsApproval`, the loop publishes `approval.requested`, `dispatch` moves the task to `needs_input`, and the run blocks until `run.approve` or `run.deny` arrives or the run is canceled. Built-in tools so far, in `tool/builtin`: `start_task` for the coordinator, `update_task` (set the task's steps) for workers, and `memory_write` (replace the notes) for both. Each takes a small interface that `dispatch` fills, and the task tools are bound to the run's own task, so a worker cannot touch another task. Still to come: `message_task`, which sends a follow-up to a task and brings back the `blocked` state, and `http_fetch`, which needs approval.
+When a tool has `NeedsApproval`, the loop publishes `approval.requested`, `dispatch` moves the task to `needs_input`, and the run blocks until `run.approve` or `run.deny` arrives or the run is canceled. While it waits, the run manager keeps the call in a list that `run.pending` returns; for that, `agent.Input.Approve` receives the whole tool call, not only its ID. Built-in tools so far, in `tool/builtin`: `start_task` for the coordinator, `update_task` (set the task's steps) for workers, and `memory_write` (replace the notes) for both. Each takes a small interface that `dispatch` fills, and the task tools are bound to the run's own task, so a worker cannot touch another task. Still to come: `message_task`, which sends a follow-up to a task and brings back the `blocked` state, and `http_fetch`, which needs approval.
 
 ### Dispatch (`internal/dispatch`)
 
@@ -446,12 +446,13 @@ internal/
   routine/             scheduler
   gateway/             method table and router, child mounting and supervision
     remote/            Peer implementation over WebSocket
-  server/              HTTP and WebSocket transport, sign-in tokens, later static assets
-web/
-  src/                 React components (.jsx) and the protocol client
-  vendor/              pinned React, ReactDOM and scheduler sources
-  build/               go run program: bundles src/ with esbuild's Go API
-  dist/                generated bundle, committed, embedded by embed.go
+  server/              HTTP and WebSocket transport, sign-in tokens, serving the UI
+web/                   package web: embed.go serves dist through Assets()
+  src/                 React components (.jsx), the protocol client, one stylesheet
+  third_party/         the production files of React, ReactDOM and scheduler, unchanged from npm
+  build/               go run program for `go generate ./web`; its test fails if dist is stale
+  dist/                generated bundle, committed, embedded
+  smoke/               optional browser smoke test (Node and jsdom), not part of the build
 docs/                  DESIGN.md, PROTOCOL.md
 ```
 
@@ -463,7 +464,7 @@ flowchart TB
   cmd --> gateway
   cmd --> config
   server --> protocol
-  server --> web
+  cmd --> web
   gateway --> dispatch
   gateway --> routine
   dispatch --> chat
@@ -503,7 +504,7 @@ Rules, checked by a test in `internal/archtest` that parses every package's impo
 
 ### Persistence
 
-One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries, memory and tokens so far; idempotency_keys, routines and delegations come with the stages that use them, each in a new migration. `store` returns its own plain row types and the errors `ErrNotFound` and `ErrConflict`; which task states exist and which moves are legal is decided in `task`, while `store` only refuses a move from a state the task is no longer in.
+One SQLite database per gateway in its data directory, through `modernc.org/sqlite` (pure Go, so cross-compiling needs no C toolchain). WAL mode, one writer connection and a small read pool. Hand-written SQL in `store` with `database/sql`; migrations are numbered `.sql` files embedded in the binary and applied at start. Tables: messages, threads, tasks, task_steps, transcript_entries, memory and tokens so far; routines and delegations come with the stages that use them, each in a new migration. `store` returns its own plain row types and the errors `ErrNotFound` and `ErrConflict`; which task states exist and which moves are legal is decided in `task`, while `store` only refuses a move from a state the task is no longer in.
 
 ### Configuration
 
@@ -534,7 +535,7 @@ children:
 
 ### Authentication
 
-- **You to a gateway.** A gateway with no tokens yet, or started with `ellie serve -setup`, prints a one-time setup token. `POST /auth/setup` exchanges it for a long-lived token: `ellie login` saves that in `~/.ellie/cli.json` (readable only by you), and a browser gets it as an `HttpOnly`, `SameSite=Strict` cookie. Only a SHA-256 hash of each token is stored; tokens are 130 random bits, so there is nothing to guess. `/rpc` and `/ws` take the token as `Authorization: Bearer` or the cookie, and refuse any request whose `Origin` is another site, so a page elsewhere cannot use the cookie. The default listen address is loopback.
+- **You to a gateway.** A gateway with no tokens yet, or started with `ellie serve -setup`, prints a one-time setup token. `POST /auth/setup` exchanges it for a long-lived token: `ellie login` saves that in `~/.ellie/cli.json` (readable only by you), and a browser gets it as an `HttpOnly`, `SameSite=Strict` cookie. Only a SHA-256 hash of each token is stored; tokens are 130 random bits, so there is nothing to guess. `/rpc` and `/ws` take the token as `Authorization: Bearer` or the cookie, and refuse any request whose `Origin` is another site, so a page elsewhere cannot use the cookie; the two sign-in routes refuse such requests too, so no other site can set it. `POST /auth/session` sets the cookie from a long-lived token, so a browser can sign in with the token `ellie login` saved. The UI's pages are served with a Content-Security-Policy that allows only the gateway's own scripts, styles and connections and forbids framing. The default listen address is loopback.
 - **Parent to remote child.** The parent always dials the child; a child never dials out. Each link has its own token, listed by hash in the child's config with the `parent` role. TLS is required unless the address is loopback, a Unix socket, or on a private overlay network you declare as trusted in config (such as a Tailscale or NetBird interface, which already encrypts traffic). The `parent` role may call methods and subscribe to events, but cannot read the child's config or tokens.
 - **Trust.** Events and results from a child are data. A child cannot approve a tool call in its parent, and an agent never treats text from another gateway as your instruction.
 
@@ -561,7 +562,7 @@ Adding either means one new package, one line in the registry in `cmd/ellie`, an
 | Child awareness | Children don't know their parent | Children register with a parent | Any gateway runs alone or nested without changes, and a parent can be swapped. |
 | Wire protocol | JSON `req`/`res`/`event` frames over WebSocket, plus `POST /rpc` | gRPC; REST + SSE | Same shape as OpenClaw, readable in browser devtools, one protocol for UI, CLI and parents. gRPC adds codegen and is awkward from a browser. |
 | WebSocket library | `github.com/coder/websocket` | `gorilla/websocket` | Context-aware API, small, actively maintained. |
-| Frontend | React with JSX, bundled by esbuild's Go API through `go generate`; React sources vendored; the bundle is committed and embedded | Preact with `htm` and no build; React with Vite and npm; htmx with server templates; Solid like OpenClaw | You asked for plain React. esbuild is a Go library, so building the UI needs only Go, no Node or npm. Committing `web/dist` keeps `go build` working on its own; CI rebuilds it and fails if it is stale. |
+| Frontend | React with JSX, bundled by esbuild's Go API through `go generate`; React sources vendored; the bundle is committed and embedded | Preact with `htm` and no build; React with Vite and npm; htmx with server templates; Solid like OpenClaw | You asked for plain React. esbuild is a Go library, so building the UI needs only Go, no Node or npm. Committing `web/dist` keeps `go build` working on its own; a Go test rebuilds it and fails if it is stale, so CI catches a forgotten rebuild. |
 | Database | SQLite per gateway, `modernc.org/sqlite`, hand-written SQL | `mattn/go-sqlite3` (cgo); GORM or ent; sqlc | No cgo; SQL you can read in review. sqlc stays an option if the query count grows. |
 | Extensions | Compiled in, registered in `main` | Go `plugin` package; out-of-process plugins over RPC | Go plugins break across builds. Out-of-process plugins can come later as a child gateway, which the tree already supports. |
 | Streaming API | `iter.Seq2[Delta, error]` | Channels; callback interfaces | Range-over-func reads like a loop, needs no goroutine, and stops cleanly when the caller breaks. |
