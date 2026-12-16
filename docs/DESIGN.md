@@ -95,9 +95,11 @@ How the tree behaves:
 | Events up | A parent subscribes to each child's events and republishes them with the child's ID prefixed to `source`. A client on the root sees `source: "work/research"`. |
 | Ownership | Each gateway owns its own store, providers, agents, tasks and routines. A parent never reads a child's database; it only calls the child's methods. |
 | Unaware children | A child does not know it has a parent. Being a parent is just being a client with the `parent` role. Any gateway can be run alone. |
-| Failure isolation | Each child is supervised. A panic or lost connection marks the child down, publishes `gateway.child.down`, and calls to it fail fast with `unavailable`. The parent keeps running and restarts or reconnects with backoff. |
+| Failure isolation | Each child is supervised. A panic, a return from `Run` or a lost connection marks the child down, publishes `gateway.child.down`, and calls to it fail fast with `unavailable`. The parent keeps running and restarts or reconnects after 1 second, doubling up to 30 seconds, and back to 1 second once a child has served for a minute. `gateway.child.up` says it is back. |
 | No cycles | Every gateway has a random instance ID. The connect handshake returns the child's instance ID and those of its descendants; a parent refuses a mount that would include itself. |
 | Lifecycle | Parent context cancellation stops in-process children. Remote children keep running when the parent goes away; the parent just reconnects. |
+
+Clients choose which gateway they show. The web UI has a picker in its header that lists the tree, built by calling `gateway.info` down from the root, and marks children that are down; the chat, task list, task pages and approvals below it all show the one picked. `ellie chat` and `ellie tasks` take `-gateway work/research`. An approval waiting in a child therefore shows only once that child is picked.
 
 Why this is useful: a separate `work` gateway keeps work provider keys, history and memory apart from personal ones; a `lab` gateway on a home server runs tools that need that machine; and a gateway per long-lived subject (a house move, a project) plays the role of a channel in Duet, with its own chat, tasks and memory, while the root still shows everything.
 
@@ -170,7 +172,7 @@ type Error struct {
 }
 ```
 
-Signing in happens on the HTTP request that opens a connection (see Authentication). The first frame on a connection is a `connect` request carrying the protocol version; the answer carries the gateway's ID, and from stage 8 its instance ID and its descendants'. No other request is answered before it. After it, requests run concurrently (up to 16 at a time per connection) and are answered as they finish, and every event the gateway publishes is sent. A frame that is not a valid request closes the connection. The same method dispatch is also exposed as `POST /rpc` so it can be driven with `curl`: the body is `{method, target, params}`, and the answer is `{result}` or `{error}` with the HTTP status for its code. A call is never resent: if the connection drops before its answer comes, the client reports the call as failed, because the gateway may already have acted on it. After reconnecting, the web UI reloads what it shows, since events published while it was away are lost. A client that never resends needs no idempotency keys, so the keys planned earlier were dropped in stage 7.
+Signing in happens on the HTTP request that opens a connection (see Authentication). The first frame on a connection is a `connect` request carrying the protocol version; the answer carries the gateway's ID, and from stage 9 its instance ID and its descendants'. No other request is answered before it. After it, requests run concurrently (up to 16 at a time per connection) and are answered as they finish, and every event the gateway publishes is sent. A frame that is not a valid request closes the connection. The same method dispatch is also exposed as `POST /rpc` so it can be driven with `curl`: the body is `{method, target, params}`, and the answer is `{result}` or `{error}` with the HTTP status for its code. A call is never resent: if the connection drops before its answer comes, the client reports the call as failed, because the gateway may already have acted on it. After reconnecting, the web UI reloads what it shows, since events published while it was away are lost. A client that never resends needs no idempotency keys, so the keys planned earlier were dropped in stage 7.
 
 ### Gateway (`internal/gateway`)
 
@@ -183,18 +185,28 @@ type Peer interface {
     Events(ctx context.Context) (<-chan protocol.Event, error)
 }
 
+// Child is a gateway its parent runs. If Run returns before ctx ends, or panics, the child
+// has failed and the parent replaces it.
+type Child interface {
+    Peer
+    Run(ctx context.Context) error
+}
+
+// NewChild builds a fresh child. The parent calls it when it starts and again after each failure.
+type NewChild func() (Child, error)
+
 // Handler serves one method on this gateway. A *protocol.Error reaches the caller as is;
 // any other error is logged and reaches the caller as internal.
 type Handler func(ctx context.Context, params json.RawMessage) (any, error)
 
 func New(cfg Config, deps Deps) (*Gateway, error)
-func (g *Gateway) Mount(id string, child Peer, restart RestartPolicy) error // before Run
-func (g *Gateway) Run(ctx context.Context) error                            // owns every goroutine; returns when ctx ends
+func (g *Gateway) Mount(id string, build NewChild) error // before Run
+func (g *Gateway) Run(ctx context.Context) error       // owns every goroutine; returns when ctx ends
 func (g *Gateway) Call(ctx context.Context, req protocol.Request) (json.RawMessage, error)
 func (g *Gateway) Events(ctx context.Context) (<-chan protocol.Event, error)
 ```
 
-`remote.Client` dials a child's WebSocket, authenticates as `parent`, and implements `Peer`. Because local and remote children share one interface, the router has no special cases. `Peer` and `Mount` arrive with child gateways in stage 8; until then a request with a non-empty target is `not_found`.
+`remote.Client` dials a child's WebSocket, authenticates as `parent`, and implements `Peer`. Because local and remote children share one interface, the router has no special cases. An in-process child is a `*Gateway` with its store, which it closes when `Run` returns; `cmd/ellie` builds them from config. The parent subscribes to a new child's events before running it, so none are missed, and forwards them with `bus.Forward`, which keeps the child's `seq`. A request whose target names no child is `not_found`; one for a child that is down is `unavailable`. `gateway.info` lists the children and whether each is up. The `RestartPolicy` planned earlier was dropped in stage 8: a child is always restarted, and one that should stay down is left out of the config. The gateway does not tag its own log lines with its ID, because only the caller knows its path in the tree.
 
 The methods are listed in one table in `gateway/methods.go`, each with typed params and result: `gateway.info`, `chat.send`, `chat.list`, `thread.get`, `task.list`, `task.get` (with its transcript), `task.create`, `task.cancel`, `run.pending` (the tool calls waiting for a decision, so a page opened later still shows them), `run.approve`, `run.deny`, `memory.get` and `memory.set`. Params are decoded strictly, so an unknown field is a `bad_request` rather than silently ignored. `chat.send` posts to the main conversation only; replying inside a task's thread comes with `message_task`.
 
@@ -500,7 +512,7 @@ Rules, checked by a test in `internal/archtest` that parses every package's impo
 - **Cancellation.** Every call takes `context.Context` first. Stopping a task cancels its run context, which aborts the HTTP request to the provider and is passed to tools. Model calls and tool calls also get their own timeouts.
 - **Channels vs mutexes.** Channels for streams and hand-offs (events, run results). Mutexes for small shared maps such as the method registry and child table. No lock is held across I/O or a channel send.
 - **Backpressure.** `Publish` never blocks. Each subscriber has a bounded buffer (256 by default); when it is full, that subscriber's events are dropped and counted. Clients notice the gap from `seq` and refetch state. Token deltas are allowed to drop; everything that matters (messages, task states) is in the store first.
-- **Panics.** Recovered at two boundaries only: a run (the task becomes `failed` with the panic in its log) and an in-process child gateway (marked down and restarted). Anywhere else a panic is a bug and crashes the process.
+- **Panics.** Recovered at two boundaries only: a run (the task becomes `failed` with the panic in its log) and an in-process child gateway's `Run` (marked down and restarted). Anywhere else a panic is a bug and crashes the process; that includes a goroutine a child starts outside a run.
 
 ### Persistence
 
@@ -523,7 +535,7 @@ agents:
   worker:      { provider: local, model: "${WORKER_MODEL}", tools: [update_task], max_turns: 30 }
 ```
 
-An agent may set `prompt` to replace Ellie's default system prompt for its role, and `max_tokens`. Provider kinds are `anthropic`, `openai` (any OpenAI-compatible endpoint, with `base_url`) and `ollama`. `config` checks what it can on its own (kinds, keys, that every agent's provider exists and the coordinator is defined); tool names are checked by `dispatch` when the gateway starts. Children come in stage 8:
+An agent may set `prompt` to replace Ellie's default system prompt for its role, and `max_tokens`. Provider kinds are `anthropic`, `openai` (any OpenAI-compatible endpoint, with `base_url`) and `ollama`. `config` checks what it can on its own (kinds, keys, that every agent's provider exists and the coordinator is defined); tool names are checked by `dispatch` when the gateway starts. A gateway's children are listed by ID; `inline` children run in the same process (stage 8) and `remote` ones on another machine (stage 9):
 
 ```yaml
 children:
@@ -532,6 +544,8 @@ children:
   - id: lab
     remote: { url: wss://lab.local:7420/ws, token: "${LAB_LINK_TOKEN}" }
 ```
+
+An inline child's file is a complete config of its own, and its path is taken from the folder of the file that names it. Its `id` must match the ID it is listed under, and its `listen` is unused, since it is reached only through its parent. `config.Load` reads the whole tree and refuses a file that includes itself, directly or through its children, and two gateways sharing a `data_dir`, as two children with the same ID and the default `data_dir` would.
 
 ### Authentication
 
